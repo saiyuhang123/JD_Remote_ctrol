@@ -32,7 +32,7 @@ def generate_launch_description():
         description='设备用户名'
     )
     password_arg = DeclareLaunchArgument(
-        'password', default_value='zmdl@603',
+        'password', default_value='a1234567',
         description='设备密码'
     )
     channel_arg = DeclareLaunchArgument(
@@ -48,7 +48,7 @@ def generate_launch_description():
         description='自动登录成功后开始取流'
     )
     enable_face_capture_arg = DeclareLaunchArgument(
-        'enable_face_capture', default_value='true',
+        'enable_face_capture', default_value='false',
         description='登录后接收相机原生人脸抓拍报警并保存图片'
     )
     face_capture_dir_arg = DeclareLaunchArgument(

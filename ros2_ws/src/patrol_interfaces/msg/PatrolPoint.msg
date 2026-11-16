@@ -10,3 +10,4 @@ uint64 revision
 bool inspection_enabled
 uint8 ptz_preset
 string recognition_prompt
+string action

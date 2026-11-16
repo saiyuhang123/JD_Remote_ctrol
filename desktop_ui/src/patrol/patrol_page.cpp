@@ -283,6 +283,11 @@ void PatrolPage::buildUi() {
   pointInspectionEnabled_ = new QCheckBox("启用到点巡检", inspectionGroup);
   pointInspectionEnabled_->setObjectName("patrolPointInspectionEnabled");
   inspectionLayout->addWidget(pointInspectionEnabled_);
+  pointAction_ = new QComboBox(inspectionGroup);
+  pointAction_->setObjectName("patrolPointAction");
+  pointAction_->addItem("仅到达", "none"); pointAction_->addItem("到点拍照", "photo");
+  pointAction_->addItem("到点抓取", "grasp"); pointAction_->addItem("到点打磨", "polish");
+  inspectionLayout->addWidget(pointAction_);
   auto *shotsGroup = new QGroupBox("拍摄视角（1～4×）", inspectionGroup);
   auto *shotsLayout = new QVBoxLayout(shotsGroup);
   shotsLayout->setSpacing(7);
@@ -651,7 +656,15 @@ void PatrolPage::buildUi() {
   connect(saveCurrentPointButton_, &QPushButton::clicked, this, &PatrolPage::saveCurrentPoint);
   connect(upsertPointButton_, &QPushButton::clicked, this, &PatrolPage::upsertSelectedPoint);
   connect(pointInspectionEnabled_, &QCheckBox::toggled, this,
-          [this](bool) { updateActionStates(); });
+          [this](bool checked) {
+    const auto action = pointAction_->currentData().toString();
+    if (action == "photo" || action == "none") pointAction_->setCurrentIndex(checked ? 1 : 0);
+    updateActionStates();
+  });
+  connect(pointAction_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this] {
+    pointInspectionEnabled_->setChecked(pointAction_->currentData().toString() == "photo");
+    updateActionStates();
+  });
   connect(pointSavePtzPreset_, &QPushButton::clicked, this, [this] {
     if (!ros_ || offline_) {
       setMessage(QStringLiteral("相机 ROS 适配器不可用，无法设置云台预置位"), true);
@@ -1018,9 +1031,9 @@ void PatrolPage::populatePoints() {
     pointsTable_->setItem(row, 1, readOnlyItem(QString::number(point.x, 'f', 3)));
     pointsTable_->setItem(row, 2, readOnlyItem(QString::number(point.y, 'f', 3)));
     pointsTable_->setItem(row, 3, readOnlyItem(QString::number(point.yaw * 180.0 / kPi, 'f', 2)));
-    const QString action = point.inspectionEnabled
-        ? QStringLiteral("云台抓拍巡检")
-        : QStringLiteral("仅导航");
+    const QString action = point.action == "grasp" ? QStringLiteral("到点抓取")
+        : point.action == "polish" ? QStringLiteral("到点打磨")
+        : point.inspectionEnabled ? QStringLiteral("云台抓拍巡检") : QStringLiteral("仅导航");
     pointsTable_->setItem(row, 4, readOnlyItem(action));
     pointsTable_->setItem(row, 5, readOnlyItem(QString::number(point.revision)));
   }
@@ -1177,9 +1190,9 @@ void PatrolPage::syncStepTable() {
     stepsTable_->setItem(row, 1, readOnlyItem(QString::number(step.x, 'f', 3)));
     stepsTable_->setItem(row, 2, readOnlyItem(QString::number(step.y, 'f', 3)));
     stepsTable_->setItem(row, 3, readOnlyItem(QString::number(step.dwellSeconds, 'f', 1)));
-    const QString action = step.inspectionEnabled
-        ? QStringLiteral("云台抓拍巡检")
-        : QStringLiteral("仅导航");
+    const QString action = step.action == "grasp" ? QStringLiteral("到点抓取")
+        : step.action == "polish" ? QStringLiteral("到点打磨")
+        : step.inspectionEnabled ? QStringLiteral("云台抓拍巡检") : QStringLiteral("仅导航");
     stepsTable_->setItem(row, 4, readOnlyItem(action));
   }
   updateEmptyTable(stepsTable_);
@@ -1243,6 +1256,9 @@ void PatrolPage::updatePointFormFromSelection() {
     pointY_->setValue(point.y);
     pointYaw_->setValue(point.yaw * 180.0 / kPi);
     pointInspectionEnabled_->setChecked(point.inspectionEnabled);
+    const QString action = point.action.isEmpty()
+        ? (point.inspectionEnabled ? "photo" : "none") : point.action;
+    pointAction_->setCurrentIndex(pointAction_->findData(action));
     pointPtzPreset_->setValue(point.ptzPreset > 0 ? point.ptzPreset : 1);
     pointRecognitionPrompt_->setPlainText(point.recognitionPrompt);
     loadPointShots();
@@ -1357,7 +1373,8 @@ void PatrolPage::saveCurrentPoint() {
   if (name.isEmpty()) name = QStringLiteral("当前点");
   client_->saveCurrentPoint(
       activeMapId_, name, pointInspectionEnabled_->isChecked(),
-      pointPtzPreset_->value(), pointRecognitionPrompt_->toPlainText().trimmed());
+      pointPtzPreset_->value(), pointRecognitionPrompt_->toPlainText().trimmed(),
+      pointAction_->currentData().toString());
 }
 
 void PatrolPage::upsertSelectedPoint() {
@@ -1374,7 +1391,8 @@ void PatrolPage::upsertSelectedPoint() {
   client_->upsertPoint(pointId, activeMapId_, name, pointX_->value(), pointY_->value(),
                        pointYaw_->value() * kPi / 180.0, revision,
                        pointInspectionEnabled_->isChecked(), pointPtzPreset_->value(),
-                       pointRecognitionPrompt_->toPlainText().trimmed());
+                       pointRecognitionPrompt_->toPlainText().trimmed(),
+                       pointAction_->currentData().toString());
 }
 
 void PatrolPage::deleteSelectedPoint() {
@@ -1397,6 +1415,7 @@ void PatrolPage::addStepFromPoint() {
     step.inspectionEnabled = point.inspectionEnabled;
     step.ptzPreset = point.ptzPreset;
     step.recognitionPrompt = point.recognitionPrompt;
+    step.action = point.action;
     currentSteps_.push_back(step);
     routeDirty_ = true;
     syncStepTable();

@@ -74,11 +74,21 @@ class DevicePanelTest : public QObject {
   Q_OBJECT
   QTemporaryDir project_;
   DesktopConfig config() const {
-    return DesktopConfig::load(QString(DESKTOP_UI_SOURCE_DIR) + "/config/desktop.json", DESKTOP_UI_SOURCE_DIR, project_.path());
+    auto value = DesktopConfig::load(QString(DESKTOP_UI_SOURCE_DIR) + "/config/desktop.json", DESKTOP_UI_SOURCE_DIR, project_.path());
+    value.robotPlatform = "jd03"; return value;
   }
 private slots:
   void initTestCase() { rclcpp::init(0, nullptr, rclcpp::InitOptions(), rclcpp::SignalHandlerOptions::None); }
   void cleanupTestCase() { rclcpp::shutdown(); }
+  void kybotShowsOnlyPtzDuty() {
+    auto value = DesktopConfig::load(QString(DESKTOP_UI_SOURCE_DIR) + "/config/desktop.json", DESKTOP_UI_SOURCE_DIR, project_.path());
+    DeviceClient client(value, true); DevicePanel panel(&client, true); panel.show();
+    auto *tabs = panel.findChild<QTabWidget *>("deviceTabs");
+    QVERIFY(tabs && tabs->count() == 2);
+    QVERIFY(!tabs->isTabVisible(0)); QVERIFY(tabs->isTabVisible(1));
+    QVERIFY(!panel.findChild<QLabel *>("deviceGasSummary")->isVisible());
+    QVERIFY(panel.findChild<QLabel *>("devicePtzSummary")->isVisible());
+  }
   void independentGasAndPtzNeedNoNavigationAndRetainStopInterlock() {
     DeviceFixture fixture;
     DeviceClient client(config(), false); DevicePanel panel(&client, false); panel.show();

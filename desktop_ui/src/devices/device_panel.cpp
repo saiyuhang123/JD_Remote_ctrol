@@ -52,7 +52,8 @@ DevicePanel::DevicePanel(DeviceClient *client, bool offline, QWidget *parent)
   mode->setProperty("deviceBadge", true);
   titleRow->addWidget(mode);
   layout->addLayout(titleRow);
-  layout->addWidget(deviceui::label("气体检测与云台巡航可独立运行，也可在车辆静止时使用。", this, true));
+  layout->addWidget(deviceui::label(client_->gasSupported() ? "气体检测与云台巡航可独立运行，也可在车辆静止时使用。" :
+                                      "云台巡航可独立运行，也可在车辆静止时使用。", this, true));
 
   auto *overview = new QHBoxLayout;
   overview->setSpacing(10);
@@ -276,6 +277,10 @@ DevicePanel::DevicePanel(DeviceClient *client, bool offline, QWidget *parent)
   });
   connect(client_, &DeviceClient::gasSample, this, [this](const QJsonObject &value) { view_->sample = value; view_->sampleAge.restart(); refresh(); });
   connect(client_, &DeviceClient::ptzBlocked, this, [this](bool value) { view_->ptzBlocked = value; refresh(); });
+  if (!client_->gasSupported()) {
+    tabs->setTabVisible(0, false);
+    v.gasSummary->parentWidget()->hide();
+  }
   auto *timer = new QTimer(this); connect(timer, &QTimer::timeout, this, &DevicePanel::refresh); timer->start(500); refresh();
 }
 void DevicePanel::setControlEnabled(bool enabled) { authorized_ = enabled; refresh(); }

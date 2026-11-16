@@ -4,7 +4,7 @@
 #include <QElapsedTimer>
 #include <QMainWindow>
 #include <QVector>
-class CameraPanel; class LocalController; class ProcessManager; class MapSaver; class RvizHost; class MapEditorDialog; class PatrolClient; class PatrolPage;
+class CameraPanel; class ArmPanel; class LocalController; class ProcessManager; class MapSaver; class RvizHost; class MapEditorDialog; class PatrolClient; class PatrolPage;
 class VisionPanel;
 class DesktopRemoteBridge;
 class DeviceClient; class DevicePanel;
@@ -75,12 +75,14 @@ private:
   QLineEdit *mapPrefix_ = nullptr, *navigationYaml_ = nullptr;
   QDoubleSpinBox *goalX_ = nullptr, *goalY_ = nullptr, *goalYaw_ = nullptr, *speed_ = nullptr, *turn_ = nullptr;
   CameraPanel *cameraPanel_ = nullptr;
+  ArmPanel *armPanel_ = nullptr;
   VisionPanel *visionPanel_ = nullptr;
   DesktopRemoteBridge *remoteBridge_ = nullptr;
   DeviceClient *deviceClient_ = nullptr;
   DevicePanel *devicePanel_ = nullptr;
   QWidget *deviceWindow_ = nullptr;
   QLabel *connection_ = nullptr, *pose_ = nullptr, *velocity_ = nullptr, *stopState_ = nullptr, *navState_ = nullptr;
+  QLabel *chassisStatus_ = nullptr;
   QLabel *speedValue_ = nullptr, *localizationState_ = nullptr, *guardState_ = nullptr;
   QLabel *modeBadge_ = nullptr, *navigationHint_ = nullptr, *sessionHint_ = nullptr, *messageSummary_ = nullptr;
   QLabel *power_ = nullptr, *picture_ = nullptr, *ocr_ = nullptr;

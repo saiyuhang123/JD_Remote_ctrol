@@ -40,6 +40,7 @@ class PatrolGuard(Node):
         self.declare_parameter("operator_timeout_sec", 1.5)
         self.declare_parameter("startup_grace_sec", 1.0)
         self.declare_parameter("odom_timeout_sec", 1.0)
+        self.declare_parameter("odom_topic", "/odom")
         self.declare_parameter("stop_linear_threshold", 0.03)
         self.declare_parameter("stop_angular_threshold", 0.05)
         self.declare_parameter("require_operator_heartbeat", True)
@@ -108,8 +109,8 @@ class PatrolGuard(Node):
             OperatorHeartbeat, "/patrol/operator_heartbeat", self._on_operator, 10,
             callback_group=self._callback_group)
         self.create_subscription(
-            Odometry, "/odom", self._on_odom, qos_profile_sensor_data,
-            callback_group=self._callback_group)
+            Odometry, str(self.get_parameter("odom_topic").value), self._on_odom,
+            qos_profile_sensor_data, callback_group=self._callback_group)
         self.create_subscription(
             DiagnosticArray, str(self.get_parameter("mux_diagnostics_topic").value),
             self._on_mux_diagnostics, 10, callback_group=self._callback_group)

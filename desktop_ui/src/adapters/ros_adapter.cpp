@@ -1,5 +1,6 @@
 #include "adapters/ros_adapter.h"
 #include <QTimer>
+#include <QUuid>
 #include <action_msgs/msg/goal_status_array.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
@@ -27,6 +28,9 @@
 #endif
 #ifdef DESKTOP_HAS_YUNLE_MSGS
 #include <yunle_msgs/msg/battery.hpp>
+#endif
+#ifdef DESKTOP_HAS_YHS_CAN_INTERFACES
+#include <yhs_can_interfaces/msg/chassis_info_fb.hpp>
 #endif
 #ifdef DESKTOP_HAS_HK_CAMERA
 #include <hk_camera/srv/capture_picture.hpp>
@@ -84,7 +88,7 @@ struct RosAdapter::Impl {
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr goalPreview;
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr velocity;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr emergency;
-  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr capture, speech;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr capture, speech, armTarget;
   using Navigate = nav2_msgs::action::NavigateToPose;
   using GoalHandle = rclcpp_action::ClientGoalHandle<Navigate>;
   rclcpp_action::Client<Navigate>::SharedPtr navigation;
@@ -103,19 +107,22 @@ struct RosAdapter::Impl {
   QImage latestImage;
   QTimer *imagePump = nullptr;
   RobotSnapshot state;
-  qint64 odomTime = 0, stopTime = 0, guardTime = 0, batteryTime = 0, imageTime = 0;
+  qint64 odomTime = 0, stopTime = 0, guardTime = 0, batteryTime = 0, chassisTime = 0, imageTime = 0;
   qint64 patrolHeartbeatTime = 0, patrolLockTime = 0;
   bool navReceived = false;
   std::map<quint64, std::function<void()>> cancelPending;
   quint64 nextRequest = 0;
   Impl(RosAdapter *o, const DesktopConfig &c) : owner(o), config(c) {
-    node = std::make_shared<rclcpp::Node>("robot_desktop_state");
+    auto nodeName = QStringLiteral("robot_desktop_state_") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    nodeName.remove('-');
+    node = std::make_shared<rclcpp::Node>(nodeName.toStdString());
     initialPose = node->create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>("/initialpose", 10);
     goalPreview = node->create_publisher<geometry_msgs::msg::PoseStamped>("/desktop_ui/selected_goal", 1);
     velocity = node->create_publisher<geometry_msgs::msg::Twist>("/cmd_vel_teleop", 10);
     emergency = node->create_publisher<std_msgs::msg::Bool>("/emergency_stop", 10);
     capture = node->create_publisher<std_msgs::msg::String>("/capture_request", 10);
     speech = node->create_publisher<std_msgs::msg::String>("/tts_say", 10);
+    armTarget = node->create_publisher<std_msgs::msg::String>("/yolo/target_class", 10);
     navigation = rclcpp_action::create_client<Navigate>(node, "/navigate_to_pose");
     // Keep clients alive so DDS discovery completes before an operator clicks.
     clients["/map_save"] = node->create_client<std_srvs::srv::Trigger>("/map_save");
@@ -196,11 +203,50 @@ struct RosAdapter::Impl {
       "/capture_done", 10, [this](std_msgs::msg::String::ConstSharedPtr m) { emit owner->message("业务抓拍：" + QString::fromStdString(m->data)); }));
     subscriptions.push_back(node->create_subscription<std_msgs::msg::String>(
       "/tts_status", 10, [this](std_msgs::msg::String::ConstSharedPtr m) { emit owner->message("语音：" + QString::fromStdString(m->data)); }));
+    subscriptions.push_back(node->create_subscription<std_msgs::msg::String>(
+      "/kybot_grasp/status", 10, [this](std_msgs::msg::String::ConstSharedPtr m) {
+        emit owner->armStatus(QString::fromStdString(m->data));
+      }));
 #ifdef DESKTOP_HAS_YUNLE_MSGS
     subscriptions.push_back(node->create_subscription<yunle_msgs::msg::Battery>(
       config.batteryTopic.toStdString(), rclcpp::SensorDataQoS(), [this](yunle_msgs::msg::Battery::ConstSharedPtr m) {
         if (!std::isfinite(m->capacity) || !std::isfinite(m->voltage) || m->capacity < 0 || m->capacity > 100 || m->voltage <= 0) return;
         state.battery = m->capacity; state.voltage = m->voltage; batteryTime = nowMs();
+      }));
+#endif
+#ifdef DESKTOP_HAS_YHS_CAN_INTERFACES
+    subscriptions.push_back(node->create_subscription<yhs_can_interfaces::msg::ChassisInfoFb>(
+      "/chassis_info_fb", rclcpp::SensorDataQoS(), [this](yhs_can_interfaces::msg::ChassisInfoFb::ConstSharedPtr m) {
+        const auto &info = m->bms_info_fb;
+        const auto &flags = m->bms_flag_info_fb;
+        if (flags.bms_flag_info_soc > 100 || !std::isfinite(info.bms_info_voltage) ||
+            !std::isfinite(info.bms_info_current) || !std::isfinite(info.bms_info_remaining_capacity) ||
+            info.bms_info_voltage <= 0 || info.bms_info_remaining_capacity < 0) return;
+        state.battery = flags.bms_flag_info_soc;
+        state.voltage = info.bms_info_voltage;
+        state.current = info.bms_info_current;
+        state.remainingCapacity = info.bms_info_remaining_capacity;
+        state.highTemperature = flags.bms_flag_info_hight_temperature;
+        state.lowTemperature = flags.bms_flag_info_low_temperature;
+        state.gear = m->ctrl_fb.ctrl_fb_gear;
+        state.controlMode = m->ctrl_fb.ctrl_fb_mode;
+        state.steering = m->ctrl_fb.ctrl_fb_steering;
+        state.charging = flags.bms_flag_info_charge_flag;
+        QStringList faults;
+        if (flags.bms_flag_info_single_ov) faults << "单体过压";
+        if (flags.bms_flag_info_single_uv) faults << "单体欠压";
+        if (flags.bms_flag_info_ov) faults << "总压过压";
+        if (flags.bms_flag_info_uv) faults << "总压欠压";
+        if (flags.bms_flag_info_charge_ot || flags.bms_flag_info_discharge_ot) faults << "过温";
+        if (flags.bms_flag_info_charge_ut || flags.bms_flag_info_discharge_ut) faults << "低温";
+        if (flags.bms_flag_info_charge_oc || flags.bms_flag_info_discharge_oc) faults << "过流";
+        if (flags.bms_flag_info_short) faults << "短路";
+        if (flags.bms_flag_info_ic_error) faults << "BMS 通信异常";
+        if (flags.bms_flag_info_lock_mos) faults << "MOS 锁定";
+        if (flags.bms_flag_info_soc_warning) faults << "电量警告";
+        if (flags.bms_flag_info_soc_low_protection) faults << "低电量保护";
+        state.bmsFault = faults.join("、");
+        batteryTime = chassisTime = nowMs();
       }));
 #endif
     subscriptions.push_back(node->create_subscription<geometry_msgs::msg::PoseStamped>(
@@ -253,6 +299,7 @@ struct RosAdapter::Impl {
     state.patrolInterlockValid = patrolHeartbeatFresh || patrolLockFresh;
     if (!patrolLockFresh) state.patrolLocked = false;
     state.batteryValid = batteryTime && current - batteryTime < 5000;
+    state.chassisValid = chassisTime && current - chassisTime < config.feedbackTimeoutMs;
     const bool navPublisher = node->count_publishers("/navigate_to_pose/_action/status") > 0;
     state.navigationKnown = !navPublisher || navReceived || cancellationKnown.load();
     if (!navPublisher) { observedNavActive.store(false); navReceived = false; }
@@ -275,12 +322,10 @@ struct RosAdapter::Impl {
     emit owner->snapshot(state);
   }
   bool motionConflict() {
-    const auto ownGid = velocity->get_gid();
     for (const auto &info : node->get_publishers_info_by_topic("/cmd_vel_teleop")) {
-      if (!std::equal(info.endpoint_gid().begin(), info.endpoint_gid().end(), ownGid.data)) {
-        emit owner->message("本地控制未执行：/cmd_vel_teleop 还有发布者 " + QString::fromStdString(info.node_name()) + "，请先停止远程网关或其他手动控制端");
-        return true;
-      }
+      if (info.node_name() == node->get_name() && info.node_namespace() == node->get_namespace()) continue;
+      emit owner->message("本地控制未执行：/cmd_vel_teleop 还有发布者 " + QString::fromStdString(info.node_name()) + "，请先停止远程网关或其他手动控制端");
+      return true;
     }
     return false;
   }
@@ -580,6 +625,30 @@ void RosAdapter::recognize() {
 #else
   emit requestFinished("ocr", false, "构建时未发现 ocr_interfaces 消息包");
 #endif
+}
+void RosAdapter::armCommand(const QString &command) {
+  const QStringList allowed{"open", "close", "grasp", "grasp_hold", "place", "home", "home2", "ready", "status"};
+  if (!allowed.contains(command)) { emit message("不支持的机械臂命令：" + command); return; }
+  const auto service = "/yolo_grasp/" + command.toStdString();
+  if (!impl_->clients[service]) impl_->clients[service] = impl_->node->create_client<std_srvs::srv::Trigger>(service);
+  auto request = std::make_shared<std_srvs::srv::Trigger::Request>();
+  impl_->request<std_srvs::srv::Trigger>("arm_" + command, service, request, [this](auto r) {
+    emit requestFinished("arm_command", r->success, QString::fromStdString(r->message));
+  });
+}
+void RosAdapter::polishCommand(const QString &command) {
+  const QStringList allowed{"run", "cancel", "home"};
+  if (!allowed.contains(command)) { emit message("不支持的打磨命令：" + command); return; }
+  const auto service = "/elite_polish/" + command.toStdString();
+  if (!impl_->clients[service]) impl_->clients[service] = impl_->node->create_client<std_srvs::srv::Trigger>(service);
+  auto request = std::make_shared<std_srvs::srv::Trigger::Request>();
+  impl_->request<std_srvs::srv::Trigger>("polish_" + command, service, request, [this](auto r) {
+    emit requestFinished("arm_command", r->success, QString::fromStdString(r->message));
+  });
+}
+void RosAdapter::setArmTarget(const QString &target) {
+  if (target.trimmed().isEmpty()) { emit message("抓取目标类别不能为空"); return; }
+  impl_->armTarget->publish(std_msgs::msg::String().set__data(target.trimmed().toStdString()));
 }
 void RosAdapter::saveState(const QString &backend, const QString &prefix) {
   if (backend == "fastlio") {

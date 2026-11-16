@@ -1,12 +1,12 @@
-# 上位机 CPU 模型清单
+# 上位机 CUDA 模型清单
 
-当前运行链路只使用以下五个文件。完整文件大小与 SHA-256 见 `model_manifest.json`；模型随包安装，不在启动时联网下载。仓库中原有 YOLOv8、SFace 仅作历史兼容保留，当前独立视觉链路不加载它们，也不读取人脸身份库。
+当前运行链路使用以下 ONNX 文件，并强制 ONNX Runtime CUDAExecutionProvider；CUDA 不可用时直接报错，不回退 CPU。完整文件大小与 SHA-256 见 `model_manifest.json`；模型随包安装，不在启动时联网下载。仓库中原有 YOLOv8、SFace 和 OpenVINO IR 仅作历史兼容保留，当前独立视觉链路不加载它们，也不读取人脸身份库。
 
 | 功能 | 文件 | 来源与许可 |
 | --- | --- | --- |
 | 人脸位置、小图 | `face_detection_yunet.onnx` | [OpenCV Zoo YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/face_detection_yunet)，MIT，见 `LICENSE.face-yunet` |
-| 行人 class 0 | `yolo26n_openvino_model/yolo26n.xml`、`.bin` | [Ultralytics YOLO26n](https://docs.ultralytics.com/models/yolo26/)，AGPL-3.0，见 `LICENSE.ultralytics` |
-| 中国车牌四角点 | `license_plate_detection_lpd_yunet_2023mar.onnx` | [OpenCV Zoo LPD-YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/license_plate_detection_yunet)，Apache-2.0，见 `LICENSE.lpd-yunet` |
+| 行人 class 0 | `yolo26n.onnx` | [Ultralytics YOLO26n](https://docs.ultralytics.com/models/yolo26/)，AGPL-3.0，见 `LICENSE.ultralytics` |
+| 中国车牌四角点 | `license_plate_detection_lpd_yunet_2023mar_dynamic.onnx` | [OpenCV Zoo LPD-YuNet](https://github.com/opencv/opencv_zoo/tree/main/models/license_plate_detection_yunet)，Apache-2.0，见 `LICENSE.lpd-yunet` |
 | 车牌字符识别 | `plate_recognition_hyperlpr3.onnx` | [HyperLPR3](https://github.com/szad670401/HyperLPR)，Apache-2.0，见 `LICENSE.hyperlpr3` |
 
 LPD 原文件下载地址：
@@ -16,7 +16,7 @@ LPD 原文件下载地址：
 
 ## YOLO26n 导出复现
 
-本次在隔离环境 `~/.cache/robot_vision_export` 导出，未给 ROS 的全局 Python 安装 PyTorch。源权重为官方 [v8.4.0/yolo26n.pt](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n.pt)。工具版本为 CPU torch 2.6.0+cpu、torchvision 0.21.0+cpu、ultralytics 8.4.182、onnx 1.17.0、numpy 1.26.4。新机器复现时先创建独立 venv，安装这些版本；torch/torchvision 使用官方 CPU wheel 源。
+源权重为官方 [v8.4.0/yolo26n.pt](https://github.com/ultralytics/assets/releases/download/v8.4.0/yolo26n.pt)。本次使用本机已有的 ultralytics 8.4.182、ONNX 1.17.0 和 NVIDIA PyTorch 环境导出；不需要 OpenVINO。
 
 导出环境执行，`YOLO_AUTOINSTALL=false` 可阻止工具额外安装依赖：
 
@@ -27,15 +27,7 @@ YOLO('/绝对路径/yolo26n.pt').export(
     opset=17, simplify=False, dynamic=False, nms=False)
 ```
 
-然后用运行环境中已固定的 OpenVINO **2024.6.0** 转换：
-
-```python
-import openvino as ov
-model = ov.convert_model('/绝对路径/yolo26n.onnx')
-ov.save_model(model, '/绝对路径/yolo26n_openvino_model/yolo26n.xml', compress_to_fp16=True)
-```
-
-实际输入是 `[1,3,640,640]`，输出是 `[1,300,6]` 的 `xyxy,score,class`；使用端到端检测头，后处理不再做第二次 NMS。运行端无需 torch、ultralytics 或 onnx 包。重新导出可能改变文件 hash，需重新验证后更新清单。
+实际输入是 `[1,3,640,640]`，输出是 `[1,300,6]` 的 `xyxy,score,class`；使用端到端检测头，后处理不再做第二次 NMS。运行端使用 ONNX Runtime CUDA，无需 torch、ultralytics 或 OpenVINO。重新导出可能改变文件 hash，需重新验证后更新清单。
 
 ## 无设备验证
 

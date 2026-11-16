@@ -25,12 +25,12 @@ def main():
     import transforms3d  # Check the ROS/NumPy compatibility pin too.
     import cv2
     import numpy as np
-    from detector_node.detection_pipeline import YunetCpu, YoloCpu, LpdYunetCpu, PlateTextCpu, Pipeline
+    from detector_node.detection_pipeline import YunetGpu, YoloGpu, LpdYunetGpu, PlateTextGpu, Pipeline
     cv2.setNumThreads(2)
-    face = YunetCpu(root/'face_detection_yunet.onnx')
-    person = YoloCpu(root/'yolo26n_openvino_model/yolo26n.xml')
-    plate = LpdYunetCpu(root/'license_plate_detection_lpd_yunet_2023mar.onnx')
-    text = PlateTextCpu(root/'plate_recognition_hyperlpr3.onnx')
+    face = YunetGpu(root/'face_detection_yunet.onnx')
+    person = YoloGpu(root/'yolo26n.onnx')
+    plate = LpdYunetGpu(root/'license_plate_detection_lpd_yunet_2023mar_dynamic.onnx')
+    text = PlateTextGpu(root/'plate_recognition_hyperlpr3.onnx')
     blank = np.zeros((1080, 1920, 3), np.uint8)
     timings = {}
     for name, model in [('face', face), ('person', person), ('plate', plate)]:
@@ -56,7 +56,7 @@ def main():
         assert len(events) == 1 and events[0]['plate_text'] == '苏ED51712', 'plate sample failed'
         print(json.dumps(dict(sample_faces=len(faces), sample_people=len(people),
                               consecutive_plate_event=events[0]['plate_text']), ensure_ascii=False))
-    print('CPU models ready. No ROS node, camera connection or motion command was created.')
+    print('CUDA models ready. No ROS node, camera connection or motion command was created.')
 
 
 if __name__ == '__main__':

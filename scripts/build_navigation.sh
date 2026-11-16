@@ -4,6 +4,8 @@ project_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 # ROS setup scripts can read unset variables.
 set +u
 source /opt/ros/humble/setup.bash
+KYBOT_WS="${KYBOT_WS:-/home/nvidia/kybot_ws}"
+if [[ -f "$KYBOT_WS/install/setup.bash" ]]; then source "$KYBOT_WS/install/setup.bash"; fi
 set -u
 cd "$project_dir/ros2_ws"
 export CMAKE_BUILD_PARALLEL_LEVEL=${CMAKE_BUILD_PARALLEL_LEVEL:-2}

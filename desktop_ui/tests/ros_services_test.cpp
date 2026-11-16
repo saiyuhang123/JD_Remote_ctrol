@@ -19,6 +19,9 @@
 #ifdef DESKTOP_HAS_OCR_INTERFACES
 #include <ocr_interfaces/srv/recognize_text.hpp>
 #endif
+#ifdef DESKTOP_HAS_YHS_CAN_INTERFACES
+#include <yhs_can_interfaces/msg/chassis_info_fb.hpp>
+#endif
 #ifdef DESKTOP_HAS_SLAM_TOOLBOX
 #include <slam_toolbox/srv/serialize_pose_graph.hpp>
 #endif
@@ -41,10 +44,39 @@ auto mockService(const rclcpp::Node::SharedPtr &node, const std::string &name, C
 }
 class ServicesTest : public QObject {
   Q_OBJECT
-  DesktopConfig config() { return DesktopConfig::load(QString(DESKTOP_UI_SOURCE_DIR) + "/config/desktop.json", DESKTOP_UI_SOURCE_DIR, "/tmp"); }
+  DesktopConfig config() {
+    auto c = DesktopConfig::load(QString(DESKTOP_UI_SOURCE_DIR) + "/config/desktop.json", DESKTOP_UI_SOURCE_DIR, "/tmp");
+    c.robotPlatform = "jd03"; c.rosUnderlay.clear(); return c;
+  }
+  DesktopConfig kybotConfig() { return DesktopConfig::load(QString(DESKTOP_UI_SOURCE_DIR) + "/config/desktop.json", DESKTOP_UI_SOURCE_DIR, "/tmp"); }
 private slots:
   void initTestCase() { rclcpp::init(0, nullptr, rclcpp::InitOptions(), rclcpp::SignalHandlerOptions::None); }
   void cleanupTestCase() { rclcpp::shutdown(); }
+  void kybotProfilesUseDedicatedLaunchers() {
+    const auto c = kybotConfig();
+    QCOMPARE(c.robotPlatform, QString("kybot"));
+    QCOMPARE(c.odomTopic, QString("/odometry/filtered"));
+    const auto fastlioNavigation = ProcessManager::launchArguments(
+        c, desktopProfiles().at(0), "/tmp/fastlio/map", true, true, true, "wheel_imu");
+    QVERIFY(fastlioNavigation.contains("kybot_fastlio_navigation.launch.py"));
+    QCOMPARE(fastlioNavigation.at(2), QString("kybot_nav2"));
+    QVERIFY(fastlioNavigation.contains("odom_source:=wheel_imu"));
+    const auto fastlioMapping = ProcessManager::launchArguments(
+        c, desktopProfiles().at(1), "/tmp/fastlio/map", true, true, true, "lio");
+    QVERIFY(fastlioMapping.contains("kybot_fastlio_mapping.launch.py"));
+    for (int index : {2, 3}) {
+      const auto args = ProcessManager::launchArguments(c, desktopProfiles().at(index), "/tmp/slam/map", true, true, true, "wheel_imu");
+      QVERIFY(args.contains(index == 2 ? "kybot_2d_navigation.launch.py" : "kybot_2d_mapping.launch.py"));
+      QVERIFY(args.contains("backend:=slam_toolbox"));
+    }
+    for (int index : {4, 5}) {
+      const auto args = ProcessManager::launchArguments(c, desktopProfiles().at(index), "/tmp/carto/map", true, true, true, "wheel_imu");
+      QVERIFY(args.contains(index == 4 ? "kybot_2d_navigation.launch.py" : "kybot_2d_mapping.launch.py"));
+      QVERIFY(args.contains("backend:=cartographer"));
+    }
+    const auto environment = ProcessManager::environmentArguments(c, {"ros2", "node", "list"});
+    QVERIFY(environment.contains("/home/nvidia/kybot_ws"));
+  }
   void amclProfileUsesOccupancyMapAndPreservesOtherBackends() {
     const auto &amcl = desktopProfiles().at(2);
     QCOMPARE(amcl.id, QString("slam_navigation"));
@@ -125,6 +157,49 @@ private slots:
     QTRY_COMPARE_WITH_TIMEOUT(adapter.cameraNodeCount(), 2, 3000);
     QVERIFY(config().sessionNodeNames.contains("fastlio_mapping"));
     QVERIFY(config().sessionNodeNames.contains("global_map_publisher"));
+  }
+
+#ifdef DESKTOP_HAS_YHS_CAN_INTERFACES
+  void yhsBatteryAndChassisFeedbackIsDecoded() {
+    FixtureExecutor fixture;
+    auto publisher = fixture.node->create_publisher<yhs_can_interfaces::msg::ChassisInfoFb>(
+        "/chassis_info_fb", rclcpp::SensorDataQoS());
+    RosAdapter adapter(kybotConfig());
+    RobotSnapshot latest;
+    connect(&adapter, &RosAdapter::snapshot, this, [&](const RobotSnapshot &value) { latest = value; });
+    auto timer = fixture.node->create_wall_timer(std::chrono::milliseconds(20), [&] {
+      yhs_can_interfaces::msg::ChassisInfoFb message;
+      message.bms_flag_info_fb.bms_flag_info_soc = 78;
+      message.bms_flag_info_fb.bms_flag_info_short = true;
+      message.bms_flag_info_fb.bms_flag_info_hight_temperature = 31.5;
+      message.bms_flag_info_fb.bms_flag_info_low_temperature = 20.0;
+      message.bms_info_fb.bms_info_voltage = 24.2;
+      message.bms_info_fb.bms_info_current = -1.5;
+      message.bms_info_fb.bms_info_remaining_capacity = 12.5;
+      message.ctrl_fb.ctrl_fb_gear = 4;
+      message.ctrl_fb.ctrl_fb_mode = 2;
+      message.ctrl_fb.ctrl_fb_steering = -5.5;
+      publisher->publish(message);
+    });
+    fixture.start();
+    QTRY_VERIFY_WITH_TIMEOUT(latest.batteryValid && latest.chassisValid, 3000);
+    QCOMPARE(latest.battery, 78.0); QCOMPARE(latest.voltage, 24.200000762939453);
+    QCOMPARE(latest.current, -1.5); QCOMPARE(latest.remainingCapacity, 12.5);
+    QCOMPARE(latest.gear, 4); QCOMPARE(latest.controlMode, 2); QCOMPARE(latest.steering, -5.5);
+    QVERIFY(latest.bmsFault.contains("短路"));
+  }
+#endif
+
+  void armCommandUsesExistingTriggerService() {
+    FixtureExecutor fixture;
+    std::atomic_bool called{false};
+    auto service = mockService<std_srvs::srv::Trigger>(fixture.node, "/yolo_grasp/grasp", [&](auto, auto response) {
+      called = true; response->success = true; response->message = "isolated arm fixture";
+    });
+    fixture.start();
+    RosAdapter adapter(config());
+    adapter.armCommand("grasp");
+    QTRY_VERIFY_WITH_TIMEOUT(called.load(), 3000);
   }
 
   void externalPatrolInterlockIsDetectedFromBackendTopics() {

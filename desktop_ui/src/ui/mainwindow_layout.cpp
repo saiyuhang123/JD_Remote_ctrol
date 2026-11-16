@@ -1,6 +1,7 @@
 #include "ui/mainwindow.h"
 #include "ui/console_theme.h"
 #include "ui/camera_panel.h"
+#include "ui/arm_panel.h"
 #include "devices/device_client.h"
 #include "devices/device_panel.h"
 #include "devices/gas_readout.h"
@@ -126,7 +127,9 @@ void MainWindow::setupUi() {
   connect(enableControl_, &QCheckBox::toggled, this, [this](bool yes) {
     patrolClient_->setOperatorAuthorized(yes);
     if (!yes) cancelPatrolRun(QStringLiteral("关闭操作许可"));
-    controller_->setControlEnabled(yes); updateControls();
+    controller_->setControlEnabled(yes);
+    if (armPanel_) armPanel_->setControlEnabled(yes);
+    updateControls();
   });
   cancelButton_ = button("取消导航", headerRow, "cancelNavigation");
   cancelButton_->setProperty("motion", true); writeButtons_ << cancelButton_;
@@ -330,7 +333,8 @@ void MainWindow::setupUi() {
   cameraPanel_ = new CameraPanel(config_, ros_, offline_); connect(cameraPanel_, &CameraPanel::message, this, &MainWindow::log);
   deviceClient_ = new DeviceClient(config_, offline_, this);
   auto *deviceDialog = new QDialog(this); deviceWindow_ = deviceDialog;
-  deviceDialog->setObjectName("deviceDutyWindow"); deviceDialog->setWindowTitle("设备执勤 · 气体检测与云台巡航");
+  deviceDialog->setObjectName("deviceDutyWindow");
+  deviceDialog->setWindowTitle(config_.robotPlatform == "kybot" ? "设备执勤 · 云台巡航" : "设备执勤 · 气体检测与云台巡航");
   auto *deviceLayout = new QVBoxLayout(deviceDialog);
   deviceLayout->setContentsMargins(0, 0, 0, 0);
   devicePanel_ = new DevicePanel(deviceClient_, offline_); deviceLayout->addWidget(devicePanel_);
@@ -340,6 +344,8 @@ void MainWindow::setupUi() {
   connect(deviceClient_, &DeviceClient::ptzBlocked, cameraPanel_, &CameraPanel::setPatrolBlocked);
   connect(cameraPanel_, &CameraPanel::patrolStopRequested, deviceClient_, &DeviceClient::stopPtz);
   rightTabs_->addTab(scrollPane(cameraPanel_), "相机");
+  armPanel_ = new ArmPanel(config_, ros_, offline_); connect(armPanel_, &ArmPanel::message, this, &MainWindow::log);
+  rightTabs_->addTab(scrollPane(armPanel_), "机械臂");
   auto *capturePage = new QWidget; auto *captureLayout = pageLayout(capturePage);
   picture_ = new QLabel("尚未抓拍\n连接相机后可抓拍预览"); picture_->setObjectName("consoleCapturePreview");
   picture_->setAlignment(Qt::AlignCenter); picture_->setWordWrap(true); picture_->setMinimumSize(220, 150);
@@ -358,25 +364,6 @@ void MainWindow::setupUi() {
   connect(visionPanel_, &VisionPanel::cameraRequested, cameraPanel_, &CameraPanel::ensureCamera);
   connect(visionPanel_, &VisionPanel::message, this, &MainWindow::log);
   rightTabs_->addTab(scrollPane(capturePage), "抓拍识别");
-  auto *webPage = new QWidget; auto *webLayout = pageLayout(webPage);
-  auto *webInfo = new QGroupBox("网页端", webPage); auto *webInfoLayout = new QVBoxLayout(webInfo);
-  auto *webHint = new QLabel("网页端为只读监控与任务入口；地图、点位、路线、返航点仍由本地桌面维护。", webInfo);
-  webHint->setWordWrap(true); webInfoLayout->addWidget(webHint);
-  auto *webAddress = new QLabel("浏览器访问：http://<机器人IP>:8888/", webInfo);
-  webAddress->setTextInteractionFlags(Qt::TextSelectableByMouse); webInfoLayout->addWidget(webAddress);
-  auto *webButtons = new QHBoxLayout;
-  const QString webBase = config_.backendUrl;
-  auto *monitorWeb = button("监控台", webButtons); monitorWeb->setEnabled(!offline_);
-  connect(monitorWeb, &QPushButton::clicked, this, [webBase] { QDesktopServices::openUrl(QUrl(webBase + "/monitor.html")); });
-  auto *tasksWeb = button("巡检任务", webButtons); tasksWeb->setEnabled(!offline_);
-  connect(tasksWeb, &QPushButton::clicked, this, [webBase] { QDesktopServices::openUrl(QUrl(webBase + "/tasks.html")); });
-  auto *recordsWeb = button("巡检记录", webButtons); recordsWeb->setEnabled(!offline_);
-  connect(recordsWeb, &QPushButton::clicked, this, [webBase] { QDesktopServices::openUrl(QUrl(webBase + "/records.html")); });
-  webInfoLayout->addLayout(webButtons);
-  webLayout->addWidget(webInfo);
-  webLayout->addStretch();
-  rightTabs_->addTab(scrollPane(webPage), "网页端");
-
   monitorDock_ = addDock("相机与业务", "consoleMonitorDock", monitor, ads::RightDockWidgetArea);
   connect(rightTabs_, &QTabWidget::currentChanged, this, [this](int index) { if (index != 0 && cameraPanel_) cameraPanel_->stopInteraction(); });
   connect(monitorDock_, &ads::CDockWidget::visibilityChanged, this, [this](bool visible) { if (!visible && cameraPanel_) cameraPanel_->stopInteraction(); });
@@ -394,15 +381,19 @@ void MainWindow::setupUi() {
   auto *navCard = card("导航 / 路线巡航", 3); navState_ = new QLabel("等待状态"); navState_->setObjectName("consoleNavigationStatus"); navState_->setWordWrap(true); navState_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred); navCard->addWidget(navState_);
   auto *batteryCard = card("电池", 1); battery_ = new QProgressBar; battery_->setObjectName("consoleBattery"); battery_->setRange(0, 100); battery_->setValue(0); battery_->setFormat("—"); battery_->setMaximumWidth(130); batteryCard->addWidget(battery_);
   power_ = hint("— V", batteryCard);
-  auto *gasReadout = new GasReadout(deviceClient_, offline_);
-  metrics->addWidget(gasReadout, 2);
-  connect(gasReadout, &GasReadout::openRequested, this, &MainWindow::openDeviceWindow);
+  if (config_.robotPlatform != "kybot") {
+    auto *gasReadout = new GasReadout(deviceClient_, offline_);
+    metrics->addWidget(gasReadout, 2);
+    connect(gasReadout, &GasReadout::openRequested, this, &MainWindow::openDeviceWindow);
+  }
   auto *safetyCard = card("急停 / 巡航联锁", 2); stopState_ = new QLabel("急停未知"); stopState_->setObjectName("consoleStopStatus"); safetyCard->addWidget(stopState_);
   guardState_ = hint("巡航联锁未启用", safetyCard); guardState_->setObjectName("consoleGuardStatus");
   auto *details = new QToolButton; details->setText("详情"); details->setObjectName("consoleStatusDetails"); details->setCheckable(true); metrics->addWidget(details);
   statusLayout->addLayout(metrics);
   statusDetails_ = new QWidget; auto *detailLayout = new QVBoxLayout(statusDetails_); detailLayout->setContentsMargins(0, 5, 0, 0);
-  pose_ = hint("位姿未接入", detailLayout); pose_->setObjectName("poseStatus"); statusDetails_->hide(); statusLayout->addWidget(statusDetails_);
+  pose_ = hint("位姿未接入", detailLayout); pose_->setObjectName("poseStatus");
+  chassisStatus_ = hint("底盘与 BMS 反馈未接入", detailLayout); chassisStatus_->setObjectName("chassisStatus");
+  chassisStatus_->setWordWrap(true); statusDetails_->hide(); statusLayout->addWidget(statusDetails_);
   connect(details, &QToolButton::toggled, this, [this](bool yes) { statusDetails_->setVisible(yes); adaptConsoleDensity(); }); shellLayout->addWidget(status);
 
   auto *logPanel = new QWidget; logPanel->setObjectName("consoleLogPanel"); auto *logLayout = new QVBoxLayout(logPanel); logLayout->setContentsMargins(10, 2, 8, 2); logLayout->setSpacing(0);
@@ -423,15 +414,17 @@ void MainWindow::setupUi() {
 
 void MainWindow::refreshOdometrySource() {
   const bool fastlio = profile().backend == "fastlio";
-  const bool selectable = fastlio && profile().navigation && !profile().mapping;
-  const QString source = selectable ? fastlioNavigationOdomSource_
-                                    : (fastlio ? QString("lio") : QString("wheel_imu"));
-  // Fixed modes must not overwrite the user's FAST-LIO navigation choice.
+  const bool kybot = config_.robotPlatform == "kybot";
+  const bool selectable = fastlio && profile().navigation && !profile().mapping && !kybot;
+  const QString source = kybot && fastlio && profile().navigation ? QString("wheel_imu") :
+      (selectable ? fastlioNavigationOdomSource_ : (fastlio ? QString("lio") : QString("wheel_imu")));
   const QSignalBlocker block(odom_);
   odom_->setCurrentText(source);
   odom_->setEnabled(selectable && !process_->running() && !saver_->busy());
   QString description;
-  if (!selectable) {
+  if (kybot && fastlio && profile().navigation) {
+    description = "KYBOT 固定使用 YHS 轮速 + IMU 的 EKF，FAST-LIO 提供地图定位修正。";
+  } else if (!selectable) {
     description = fastlio ? "当前建图流程固定使用雷达 + IMU，无需切换。"
                           : "当前流程固定使用底盘 + IMU 融合，无需切换。";
   } else {

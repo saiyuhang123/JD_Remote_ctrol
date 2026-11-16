@@ -141,7 +141,7 @@ struct DeviceClient::Impl {
       if (ptzParameters->service_is_ready() && (!ptzWanted || freshPtz())) requestPtz();
       else if (ptzStartup.elapsed() > 15000) {
         ptzWaiting = false; ptzWanted = false;
-        emit owner->message("云台巡航启动超时，缺少新版本状态反馈；请构建 chassis_nav2 并检查相机");
+        emit owner->message("云台巡航启动超时，缺少状态反馈；请检查云台节点、相机和串口");
         if (ptz->running()) ptz->stop();
       }
     }
@@ -167,6 +167,7 @@ struct DeviceClient::Impl {
 DeviceClient::DeviceClient(const DesktopConfig &config, bool offline, QObject *parent)
   : QObject(parent), impl_(std::make_unique<Impl>(this, config, offline)) {}
 DeviceClient::~DeviceClient() { impl_->shutdown(); }
+bool DeviceClient::gasSupported() const { return impl_->config.robotPlatform != "kybot"; }
 void DeviceClient::setControlEnabled(bool enabled) {
   const bool wasEnabled = impl_->authorized;
   impl_->authorized = enabled;
@@ -199,7 +200,8 @@ void DeviceClient::startPtz(int speed, double sweepDegrees, double minimum, doub
   i.ptzWanted = i.ptzWaiting = true; i.ptzStartup.restart(); i.setBlocked(true);
   emit cameraRequested();
   if (!i.ptzParameters->service_is_ready() && !i.present("/ptz_patrol") && !i.ptz->running())
-    i.ptz->start({"ros2", "run", "chassis_nav2", "ptz_patrol.py"});
+    i.ptz->start({"ros2", "run", i.config.robotPlatform == "kybot" ? "kybot_nav2" : "chassis_nav2",
+                  i.config.robotPlatform == "kybot" ? "ptz_patrol" : "ptz_patrol.py"});
 }
 void DeviceClient::stopPtz() {
   auto &i = *impl_; if (i.offline) return;

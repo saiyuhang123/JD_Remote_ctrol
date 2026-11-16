@@ -16,6 +16,7 @@ public:
                 bool tiltEnabled = true, double tiltMinimum = -9, double tiltMaximum = 15, int tiltSpeed = 1);
   void stopPtz();
   void setControlEnabled(bool enabled);
+  bool gasSupported() const;
 signals:
   void message(const QString &text);
   void status(const QString &component, const QJsonObject &value);

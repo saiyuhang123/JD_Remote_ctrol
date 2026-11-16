@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "runtime": "CPU: OpenCV 4.10.0, OpenVINO 2024.6.0, ONNX Runtime 1.23.2",
+  "runtime": "GPU: ONNX Runtime 1.20.0 CUDAExecutionProvider (Orin)",
   "files": {
     "face_detection_yunet.onnx": {
       "bytes": 232589,
@@ -21,6 +21,14 @@
     "yolo26n_openvino_model/yolo26n.bin": {
       "bytes": 4868634,
       "sha256": "dc1abd81f4116aa857fce53e108c39caa831c6014fe1303de5642e79f9779491"
+    },
+    "yolo26n.onnx": {
+      "bytes": 9893947,
+      "sha256": "8b5c3c311e2f4d00c944ea5af3c17e924eb1d9271156445c743740378508e719"
+    },
+    "license_plate_detection_lpd_yunet_2023mar_dynamic.onnx": {
+      "bytes": 4146222,
+      "sha256": "dfcbc8470d0dd960bf068bb0e0c666943f0442899dadc2709903c4646cd553e1"
     }
   }
 }

@@ -173,6 +173,10 @@ InspectionTargetPage::InspectionTargetPage(PatrolClient *client, bool offline,
   yaw_=number("inspectionTargetYaw",-180,180,1);
   fields->addRow("X (m)",x_); fields->addRow("Y (m)",y_); fields->addRow("朝向 (°)",yaw_); left->addLayout(fields);
   inspect_=new QCheckBox("到达后抓拍识别",form); inspect_->setObjectName("inspectionTargetEnabled"); inspect_->setChecked(true); left->addWidget(inspect_);
+  action_=new QComboBox(form); action_->setObjectName("inspectionTargetAction");
+  action_->addItem("仅到达","none"); action_->addItem("到点拍照","photo");
+  action_->addItem("到点抓取","grasp"); action_->addItem("到点打磨","polish");
+  action_->setCurrentIndex(1); left->addWidget(action_);
   auto *settings=new QFormLayout;
   preset_=new QSpinBox(form); preset_->setObjectName("inspectionTargetPreset"); preset_->setRange(1,255);
   settings->addRow("云台预置位",preset_); left->addLayout(settings);
@@ -202,7 +206,14 @@ InspectionTargetPage::InspectionTargetPage(PatrolClient *client, bool offline,
       if (selectedPointId_.isEmpty()) useCoordinates();
     });
   }
-  connect(inspect_,&QCheckBox::toggled,this,[this]{updateControls();});
+  connect(action_,QOverload<int>::of(&QComboBox::currentIndexChanged),this,[this]{
+    inspect_->setChecked(action_->currentData().toString()=="photo"); updateControls();
+  });
+  connect(inspect_,&QCheckBox::toggled,this,[this](bool checked){
+    const auto action=action_->currentData().toString();
+    if (action=="photo" || action=="none") action_->setCurrentIndex(checked?1:0);
+    updateControls();
+  });
   connect(prompt_,&QPlainTextEdit::textChanged,this,[this]{updateControls();});
   connect(start_,&QPushButton::clicked,this,[this]{start();});
   connect(cancel_,&QPushButton::clicked,client_,&PatrolClient::cancelActiveTask);
@@ -251,7 +262,9 @@ void InspectionTargetPage::refreshPoints() {
   bool found=selectedPointId_.isEmpty();
   for (const auto &point:client_->points()) {
     if (point.mapId!=map_.mapId) continue;
-    points_->addItem(point.name+(point.inspectionEnabled?" · 巡检":" · 仅到达"),point.pointId);
+    const QString label=point.action=="grasp"?"抓取":point.action=="polish"?"打磨":
+      (point.inspectionEnabled || point.action=="photo")?"巡检":"仅到达";
+    points_->addItem(point.name+" · "+label,point.pointId);
     if (point.pointId==selectedPointId_ && point.revision==selectedPointRevision_) {found=true; points_->setCurrentIndex(points_->count()-1);}
   }
   if (!found) {selectedPointId_.clear(); selectedPointRevision_=0; targetValid_=false; message("巡检点已变化，请重新选择目标。");}
@@ -265,6 +278,8 @@ void InspectionTargetPage::chooseSavedPoint() {
     updating_=true;
     x_->setValue(point.x); y_->setValue(point.y); yaw_->setValue(point.yaw*180/kPi);
     inspect_->setChecked(point.inspectionEnabled); preset_->setValue(point.ptzPreset); prompt_->setPlainText(point.recognitionPrompt);
+    const QString action=point.action.isEmpty()?(point.inspectionEnabled?"photo":"none"):point.action;
+    action_->setCurrentIndex(action_->findData(action));
     selectedPointRevision_=point.revision; targetValid_=true; updating_=false;
     message("已选择 "+point.name+"，将使用该点保存的全部巡检设置。"); break;
   }
@@ -281,7 +296,8 @@ void InspectionTargetPage::useCoordinates() {
 void InspectionTargetPage::updateControls() {
   const bool saved=!selectedPointId_.isEmpty();
   const bool enabled=inspect_->isChecked();
-  inspect_->setEnabled(!saved); preset_->setEnabled(!saved && enabled); prompt_->setEnabled(!saved && enabled);
+  inspect_->setEnabled(!saved); action_->setEnabled(!saved);
+  preset_->setEnabled(!saved && enabled); prompt_->setEnabled(!saved && enabled);
   QString reason; const bool permitted=!permission_ || permission_(&reason);
   if (offline_) reason="离线模式不能执行任务";
   else if (!view_->valid() || map_.mapId.isEmpty()) reason="请先加载有效的活跃地图";
@@ -310,7 +326,8 @@ void InspectionTargetPage::updateControls() {
 void InspectionTargetPage::start() {
   updateControls(); if (!start_->isEnabled()) return;
   client_->inspectPoint(map_.mapId,map_.revision,selectedPointId_,selectedPointRevision_,
-      x_->value(),y_->value(),yaw_->value()*kPi/180,inspect_->isChecked(),preset_->value(),prompt_->toPlainText());
+      x_->value(),y_->value(),yaw_->value()*kPi/180,inspect_->isChecked(),preset_->value(),
+      prompt_->toPlainText(),action_->currentData().toString());
   message("正在提交到点巡检任务…"); updateControls();
 }
 

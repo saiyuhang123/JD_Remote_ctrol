@@ -1,4 +1,4 @@
-"""Independent CPU YuNet / YOLO26n / LPD-YuNet + plate text recognition."""
+"""Independent CUDA YuNet / YOLO26n / LPD-YuNet + plate text recognition."""
 import time
 import math
 from itertools import product
@@ -14,13 +14,27 @@ def iou(a, b):
     return intersection / max(1., (a[2]-a[0])*(a[3]-a[1]) + (b[2]-b[0])*(b[3]-b[1]) - intersection)
 
 
-class YoloCpu:
+def gpu_session(model_path, threads=2):
+    import onnxruntime as ort
+    if 'CUDAExecutionProvider' not in ort.get_available_providers():
+        raise RuntimeError('ONNX Runtime CUDAExecutionProvider 不可用，禁止回退 CPU')
+    options = ort.SessionOptions()
+    options.intra_op_num_threads, options.inter_op_num_threads = threads, 1
+    options.add_session_config_entry('session.intra_op.allow_spinning', '0')
+    options.add_session_config_entry('session.inter_op.allow_spinning', '0')
+    options.log_severity_level = 3
+    session = ort.InferenceSession(str(model_path), sess_options=options,
+                                   providers=['CUDAExecutionProvider'])
+    if 'CUDAExecutionProvider' not in session.get_providers():
+        raise RuntimeError(f'模型未启用 GPU：{model_path}')
+    return session
+
+
+class YoloGpu:
     """YOLO26n COCO person class; deployed export uses the NMS-free head."""
     def __init__(self, model_path, threads=2, confidence=.45):
-        import openvino as ov
-        self.model = ov.Core().compile_model(str(model_path), 'CPU',
-                                            {'INFERENCE_NUM_THREADS': threads, 'NUM_STREAMS': '1'})
-        self.output = self.model.output(0)
+        self.session = gpu_session(model_path, threads)
+        self.input = self.session.get_inputs()[0].name
         self.confidence = confidence
 
     @staticmethod
@@ -29,10 +43,8 @@ class YoloCpu:
         if prediction.ndim != 2:
             raise ValueError('unsupported YOLO output shape')
         if prediction.shape[-1] == 6:
-            # End-to-end: x1, y1, x2, y2, score, class. No second NMS.
             rows = prediction[(prediction[:, 4] >= confidence) & (prediction[:, 5] == 0)]
         elif prediction.shape[0] == 84:
-            # Also accept a COCO one-to-many export with explicit NMS.
             raw = prediction.T
             scores = raw[:, 4:]
             mask = (scores.argmax(axis=1) == 0) & (scores[:, 0] >= confidence)
@@ -61,48 +73,63 @@ class YoloCpu:
         canvas = np.full((640, 640, 3), 114, dtype=np.uint8)
         canvas[dy:dy+rh, dx:dx+rw] = cv2.resize(image, (rw, rh))
         tensor = np.ascontiguousarray(canvas[:, :, ::-1].transpose(2, 0, 1)[None], dtype=np.float32)/255.
-        return self.decode(self.model([tensor])[self.output], self.confidence, w, h, ratio, dx, dy)
+        output = self.session.run(None, {self.input: tensor})[0]
+        return self.decode(output, self.confidence, w, h, ratio, dx, dy)
 
 
-class YunetCpu:
-    """Detect faces, without identity recognition or a face database."""
+class YunetGpu:
+    """YuNet ONNX inference on CUDA, without identity recognition."""
     def __init__(self, model_path, confidence=.8, input_width=960):
-        self.input_width = input_width
-        self.model = cv2.FaceDetectorYN.create(
-            str(model_path), '', (320, 320), confidence, .3, 5000,
-            cv2.dnn.DNN_BACKEND_OPENCV, cv2.dnn.DNN_TARGET_CPU)
+        self.session = gpu_session(model_path)
+        self.input = self.session.get_inputs()[0].name
+        shape = self.session.get_inputs()[0].shape
+        self.height, self.width = int(shape[2]), int(shape[3])
+        self.confidence = confidence
 
     def __call__(self, image):
         h, w = image.shape[:2]
-        ratio = min(1., self.input_width / max(w, h))
+        ratio = min(1., self.width / max(w, h))
         rw, rh = max(1, round(w*ratio)), max(1, round(h*ratio))
         resized = cv2.resize(image, (rw, rh)) if ratio < 1. else image
-        canvas = cv2.copyMakeBorder(resized, 0, (-rh) % 32, 0, (-rw) % 32,
-                                    cv2.BORDER_CONSTANT, value=(0, 0, 0))
-        self.model.setInputSize((canvas.shape[1], canvas.shape[0]))
-        _status, faces = self.model.detect(canvas)
+        canvas = np.zeros((self.height, self.width, 3), dtype=np.uint8)
+        canvas[:rh, :rw] = resized
+        tensor = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], dtype=np.float32)
+        outputs = self.session.run(None, {self.input: tensor})
+        values = {output.name: value for output, value in zip(self.session.get_outputs(), outputs)}
+        boxes, scores = [], []
+        for stride in (8, 16, 32):
+            cells = (self.width//stride)*(self.height//stride)
+            count = cells
+            score = (values[f'cls_{stride}'].reshape(count)*values[f'obj_{stride}'].reshape(count))
+            encoded = values[f'bbox_{stride}'].reshape(count, 4)
+            cell = np.arange(cells)
+            x = (cell % (self.width//stride))*stride
+            y = (cell // (self.width//stride))*stride
+            center_x = x + encoded[:, 0]*stride
+            center_y = y + encoded[:, 1]*stride
+            width = np.exp(encoded[:, 2])*stride
+            height = np.exp(encoded[:, 3])*stride
+            for index in np.flatnonzero(score >= self.confidence):
+                left = center_x[index]-width[index]/2
+                top = center_y[index]-height[index]/2
+                boxes.append([float(left), float(top), float(width[index]), float(height[index])])
+                scores.append(float(score[index]))
+        selected = cv2.dnn.NMSBoxes(boxes, scores, self.confidence, .3, top_k=5000) if boxes else []
         result = []
-        for row in faces if faces is not None else []:
-            if not np.isfinite(row).all():
-                continue
-            x, y, width, height = row[:4]
+        for index in np.asarray(selected).reshape(-1):
+            x, y, width, height = boxes[int(index)]
             box = [max(0, int(x/ratio)), max(0, int(y/ratio)),
                    min(w, int((x+width)/ratio)), min(h, int((y+height)/ratio))]
             if box[2]-box[0] >= 20 and box[3]-box[1] >= 20:
-                result.append((-1, float(row[-1]), box))
+                result.append((-1, float(scores[int(index)]), box))
         return result
 
 
-class LpdYunetCpu:
-    """Chinese plate quadrilaterals from OpenCV Zoo LPD-YuNet.
-
-    Model contract: opencv/opencv_zoo/models/license_plate_detection_yunet.
-    NMS receives xywh boxes, never eight landmark coordinates.
-    """
+class LpdYunetGpu:
+    """Chinese plate quadrilaterals from LPD-YuNet ONNX on CUDA."""
     def __init__(self, model_path, confidence=.8, input_width=640):
-        self.model = cv2.dnn.readNet(str(model_path))
-        self.model.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
-        self.model.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+        self.session = gpu_session(model_path)
+        self.input = self.session.get_inputs()[0].name
         self.confidence, self.input_width = confidence, input_width
         self.prior_shape, self.priors = None, None
 
@@ -125,8 +152,8 @@ class LpdYunetCpu:
         canvas = cv2.copyMakeBorder(resized, 0, (-rh) % 64, 0, (-rw) % 64,
                                     cv2.BORDER_CONSTANT, value=(0, 0, 0))
         height, width = canvas.shape[:2]
-        self.model.setInput(cv2.dnn.blobFromImage(canvas))
-        loc, conf, quality = self.model.forward(['loc', 'conf', 'iou'])
+        tensor = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None], dtype=np.float32)
+        loc, conf, quality = self.session.run(['loc', 'conf', 'iou'], {self.input: tensor})
         loc, conf, quality = loc.reshape(-1, 14), conf.reshape(-1, 2), quality.reshape(-1)
         priors = self.anchors(width, height)
         if len(loc) != len(priors):
@@ -174,24 +201,13 @@ def rectify_plate(frame, corners):
     return cv2.warpPerspective(frame, cv2.getPerspectiveTransform(ordered, target), (width, height))
 
 
-class PlateTextCpu:
-    """Only HyperLPR3's text model, without its detector/classifier.
-
-    Character order and BGR normalization match HyperLPR3 0.1.3's
-    rpv3_mdict_160_r3 model. Rectified single-line plates are normalized to
-    its full input aspect ratio, including strongly foreshortened plates.
-    """
+class PlateTextGpu:
+    """HyperLPR3 text recognition with ONNX Runtime CUDA."""
     characters = ["blank", "'"] + list('0123456789ABCDEFGHJKLM NOPQRSTUVWXYZ'.replace(' ', '')) + list(
         '云京冀吉学宁川挂新晋桂民沪津浙渝港湘琼甘皖粤航苏蒙藏警豫贵赣辽鄂闽陕青鲁黑领使澳')
 
     def __init__(self, model_path, threads=2):
-        import onnxruntime as ort
-        options = ort.SessionOptions()
-        options.intra_op_num_threads, options.inter_op_num_threads = threads, 1
-        options.add_session_config_entry('session.intra_op.allow_spinning', '0')
-        options.add_session_config_entry('session.inter_op.allow_spinning', '0')
-        options.log_severity_level = 3
-        self.session = ort.InferenceSession(str(model_path), sess_options=options, providers=['CPUExecutionProvider'])
+        self.session = gpu_session(model_path, threads)
         self.input = self.session.get_inputs()[0]
         self.height, self.width = self.input.shape[2:]
 

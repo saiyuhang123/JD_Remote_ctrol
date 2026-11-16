@@ -17,6 +17,10 @@ DesktopConfig DesktopConfig::load(const QString &path, const QString &resources,
   c.resourceDir = QDir(resources).absolutePath(); c.projectRoot = QDir(project).absolutePath();
   c.backendUrl = o.value("backend_url").toString("http://127.0.0.1:8888");
   c.defaultProfile = o.value("default_profile").toString("fastlio_navigation");
+  c.robotPlatform = o.value("robot_platform").toString("jd03");
+  c.rosUnderlay = o.value("ros_underlay").toString();
+  if (c.robotPlatform != "jd03" && c.robotPlatform != "kybot")
+    throw std::runtime_error("Invalid robot_platform in desktop config");
   c.baseFrame = o.value("base_frame").toString("base_link");
   c.odomTopic = o.value("odom_topic").toString("/odom");
   c.imageTopic = o.value("image_topic").toString("/hk_camera/image_raw");

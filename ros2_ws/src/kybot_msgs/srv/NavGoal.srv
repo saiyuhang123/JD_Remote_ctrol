@@ -1,0 +1,4 @@
+geometry_msgs/Pose2D pose  #Request
+---
+bool success    # Response
+string message

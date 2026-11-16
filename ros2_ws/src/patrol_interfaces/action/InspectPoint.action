@@ -13,6 +13,7 @@ float64 yaw
 bool inspection_enabled
 uint16 ptz_preset
 string recognition_prompt
+string action
 ---
 bool success
 uint8 final_state

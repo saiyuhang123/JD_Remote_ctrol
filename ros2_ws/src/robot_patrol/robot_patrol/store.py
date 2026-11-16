@@ -24,11 +24,12 @@ from .models import (
     new_id,
     now_ns,
     validate_inspection_settings,
+    validate_point_action,
     validate_name,
     validate_route_steps,
 )
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 
 class PatrolStore(RoadStorage):
@@ -119,7 +120,8 @@ class PatrolStore(RoadStorage):
                     updated_at INTEGER NOT NULL,
                     inspection_enabled INTEGER NOT NULL DEFAULT 0,
                     ptz_preset INTEGER NOT NULL DEFAULT 0,
-                    recognition_prompt TEXT NOT NULL DEFAULT ''
+                    recognition_prompt TEXT NOT NULL DEFAULT '',
+                    action TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_points_map ON points(map_id);
 
@@ -276,6 +278,7 @@ class PatrolStore(RoadStorage):
             "ptz_preset": "INTEGER NOT NULL DEFAULT 0",
             "recognition_prompt": "TEXT NOT NULL DEFAULT ''",
             "ptz_shots_json": "TEXT NOT NULL DEFAULT '[]'",
+            "action": "TEXT NOT NULL DEFAULT ''",
         }
         for name, declaration in additions.items():
             if name not in columns:
@@ -323,6 +326,7 @@ class PatrolStore(RoadStorage):
             ptz_preset=int(row["ptz_preset"]),
             recognition_prompt=str(row["recognition_prompt"] or ""),
             shots=parse_shots(row['ptz_shots_json']),
+            action=str(row['action'] or ''),
         )
 
     @staticmethod
@@ -493,12 +497,14 @@ class PatrolStore(RoadStorage):
     def upsert_point(self, point_id: str, map_id: str, name: str, x: float, y: float,
                      yaw: float, source: str, sampled_at: int,
                      expected_revision: int = 0, inspection_enabled: bool = False,
-                     ptz_preset: int = 0, recognition_prompt: str = "") -> Point:
+                     ptz_preset: int = 0, recognition_prompt: str = "",
+                     action: str = "") -> Point:
         import math
         if not all(math.isfinite(float(v)) for v in (x, y, yaw)):
             raise PatrolError("INVALID_DATA", "点位坐标必须是有限数值")
         name = validate_name(name, "点位名称")
         self.get_map(map_id)
+        action, inspection_enabled = validate_point_action(action, inspection_enabled)
         now = now_ns()
         with self._transaction() as conn:
             row = None
@@ -516,10 +522,10 @@ class PatrolStore(RoadStorage):
                 conn.execute(
                     """UPDATE points SET map_id=?,name=?,x=?,y=?,yaw=?,source=?,sampled_at=?,
                        revision=?,updated_at=?,inspection_enabled=?,ptz_preset=?,
-                       recognition_prompt=? WHERE point_id=?""",
+                       recognition_prompt=?,action=? WHERE point_id=?""",
                     (map_id, name, float(x), float(y), float(yaw), source, int(sampled_at),
                      revision, now, 1 if inspection_enabled else 0, int(ptz_preset),
-                     recognition_prompt, point_id),
+                     recognition_prompt, action, point_id),
                 )
                 # A route's stored point_id is not enough to detect a changed
                 # point value. Bump every referencing route so an old preview
@@ -536,11 +542,11 @@ class PatrolStore(RoadStorage):
                 conn.execute(
                     """INSERT INTO points(point_id,map_id,name,x,y,yaw,source,sampled_at,
                        revision,created_at,updated_at,inspection_enabled,ptz_preset,
-                       recognition_prompt) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       recognition_prompt,action) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (chosen_id, map_id, name, float(x), float(y), float(yaw), source,
                      int(sampled_at), revision, now, now,
                      1 if inspection_enabled else 0, int(ptz_preset),
-                     recognition_prompt),
+                     recognition_prompt, action),
                 )
             row = conn.execute("SELECT * FROM points WHERE point_id = ?", (chosen_id,)).fetchone()
             return self._point_from_row(row)
@@ -592,7 +598,8 @@ class PatrolStore(RoadStorage):
         rows = conn.execute(
             """SELECT s.step_id, s.step_order, s.point_id, s.dwell_seconds,
                       p.name AS point_name, p.x, p.y, p.yaw,
-                      p.inspection_enabled, p.ptz_preset, p.recognition_prompt, p.ptz_shots_json
+                      p.inspection_enabled, p.ptz_preset, p.recognition_prompt, p.ptz_shots_json,
+                      p.action
                FROM route_steps s JOIN points p ON p.point_id=s.point_id
                WHERE s.route_id=? ORDER BY s.step_order""", (route_id,)
         ).fetchall()
@@ -605,6 +612,7 @@ class PatrolStore(RoadStorage):
                 ptz_preset=int(row["ptz_preset"]),
                 recognition_prompt=str(row["recognition_prompt"] or ""),
                 shots=self._parse_shots(row['ptz_shots_json']),
+                action=str(row['action'] or ''),
             ) for row in rows
         ]
 

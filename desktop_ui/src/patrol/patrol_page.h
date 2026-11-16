@@ -143,6 +143,7 @@ private:
   QDoubleSpinBox *pointY_ = nullptr;
   QDoubleSpinBox *pointYaw_ = nullptr;
   QCheckBox *pointInspectionEnabled_ = nullptr;
+  QComboBox *pointAction_ = nullptr;
   QPushButton *pointReadPtzButton_ = nullptr;
   QSpinBox *pointPtzPreset_ = nullptr;
   QPushButton *pointSavePtzPreset_ = nullptr;

@@ -299,8 +299,18 @@ void MainWindow::updateSnapshot(const RobotSnapshot &s) {
   if (!s.navigationAvailable) lastNavigationEvent_.clear();
   battery_->setValue(s.batteryValid ? qRound(s.battery) : 0);
   battery_->setFormat(s.batteryValid ? "%p%" : "—");
-  power_->setText(s.batteryValid ? QString::number(s.voltage, 'f', 1) + " V" : "— V");
-  battery_->setToolTip(s.batteryValid ? "真实底盘电池反馈" : "电池反馈未接入或已过期");
+  power_->setText(s.batteryValid ? QString("%1 V · %2 A").arg(s.voltage, 0, 'f', 1).arg(s.current, 0, 'f', 2) : "— V");
+  battery_->setToolTip(s.batteryValid ? QString("YHS BMS 真实反馈\n剩余容量 %1 Ah\n温度 %2 / %3 °C\n%4")
+      .arg(s.remainingCapacity, 0, 'f', 2).arg(s.highTemperature, 0, 'f', 1).arg(s.lowTemperature, 0, 'f', 1)
+      .arg(!s.bmsFault.isEmpty() ? "报警：" + s.bmsFault : s.charging ? "正在充电" : "无 BMS 报警") : "电池反馈未接入或已过期");
+  if (s.chassisValid) {
+    const QStringList gears{"禁用", "P", "R", "N", "D"};
+    const QString gear = s.gear >= 0 && s.gear < gears.size() ? gears.at(s.gear) : "未知";
+    chassisStatus_->setText(QString("底盘：%1 挡 · 控制模式 %2 · 转角 %3°\nBMS：剩余 %4 Ah · 温度 %5 / %6 °C · %7")
+        .arg(gear).arg(s.controlMode).arg(s.steering, 0, 'f', 1)
+        .arg(s.remainingCapacity, 0, 'f', 2).arg(s.highTemperature, 0, 'f', 1).arg(s.lowTemperature, 0, 'f', 1)
+        .arg(!s.bmsFault.isEmpty() ? s.bmsFault : s.charging ? "充电中" : "状态正常"));
+  } else chassisStatus_->setText("底盘与 BMS 反馈未接入或已过期");
   updateControls();
 }
 void MainWindow::sendGoal(double x, double y, double yaw) {

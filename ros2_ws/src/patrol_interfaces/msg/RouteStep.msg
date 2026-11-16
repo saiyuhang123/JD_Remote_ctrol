@@ -8,3 +8,4 @@ float64 dwell_seconds
 bool inspection_enabled
 uint8 ptz_preset
 string recognition_prompt
+string action

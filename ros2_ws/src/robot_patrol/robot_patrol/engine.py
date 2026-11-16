@@ -6,7 +6,7 @@ from typing import Any, Callable
 import threading
 import time
 
-from .models import PatrolError, RunRecord, RouteSnapshot, new_id, now_ns
+from .models import PatrolError, RunRecord, RouteSnapshot, new_id, now_ns, point_action
 from .store import PatrolStore
 
 # Mirrors patrol_interfaces/msg/PatrolStatus.msg.
@@ -110,7 +110,8 @@ class PatrolEngine:
                  min_dispatch_interval: float = 0.5, inspection_cb: Callable | None = None,
                  inspection_depart_cb: Callable | None = None,
                  inspection_finish_cb: Callable | None = None,
-                 event_cb: Callable | None = None):
+                 event_cb: Callable | None = None,
+                 point_action_cb: Callable | None = None):
         self.store = store
         self.snapshot = snapshot
         self.run_id = run_id
@@ -125,6 +126,7 @@ class PatrolEngine:
         self.inspection_depart_cb = inspection_depart_cb
         self.inspection_finish_cb = inspection_finish_cb
         self.event_cb = event_cb
+        self.point_action_cb = point_action_cb
         self.flags = ControlFlags()
         self._status_lock = threading.RLock()
         self._status: dict[str, Any] = {
@@ -348,6 +350,38 @@ class PatrolEngine:
                         self._record_attempt(loop_index, step_index, attempt_index, step,
                                              "SUCCEEDED", actual, started_at)
                         self._emit_event('point_arrived')
+                        action_name = point_action(step)
+                        if action_name in ('grasp', 'polish'):
+                            if self.point_action_cb is None:
+                                return self._failed(
+                                    completed_loops, completed_steps, 'ACTION_UNAVAILABLE',
+                                    '当前任务未配置机械臂动作执行器')
+                            self._set_status(
+                                state=STATE_INSPECTING, loop_index=loop_index,
+                                step_index=step_index, current_point_name=step.point_name,
+                                message='正在执行' + ('抓取' if action_name == 'grasp' else '打磨'))
+                            self._emit_event('inspection_started')
+                            try:
+                                outcome = self.point_action_cb(
+                                    action_name, step, flags=self.flags)
+                            except Exception as error:
+                                return self._failed(
+                                    completed_loops, completed_steps, 'ACTION_FAILED',
+                                    f'到点动作异常：{error}')
+                            if self.flags.cancel_requested:
+                                return self._canceled(completed_loops, completed_steps)
+                            if self.flags.pause_requested or getattr(outcome, 'error_code', '') == 'PAUSED':
+                                if self._pause_and_wait(STATE_PAUSED) == 'CANCELED':
+                                    return self._canceled(completed_loops, completed_steps)
+                                continue
+                            if not bool(getattr(outcome, 'success', False)):
+                                return self._failed(
+                                    completed_loops, completed_steps,
+                                    str(getattr(outcome, 'error_code', '') or 'ACTION_FAILED'),
+                                    str(getattr(outcome, 'message', '') or '机械臂动作失败'))
+                            self._set_status(state=STATE_DWELLING,
+                                             message=str(getattr(outcome, 'message', '')))
+                            self._emit_event('inspection_completed')
                         if bool(getattr(step, "inspection_enabled", False)) and self.inspection_cb:
                             self._set_status(
                                 state=STATE_INSPECTING, loop_index=loop_index,

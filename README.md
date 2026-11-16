@@ -1,6 +1,64 @@
 # Remote_ctrol 巡检机器人使用与维护
 
-适用设备：**jkbot-180**。工程目录：`/home/jkbot/Remote_ctrol`。维护基线：2026-10-30，Ubuntu 22.04 / ROS 2 Humble。
+当前导航移植目标：**KYBOT（YHS 阿克曼底盘）**。工程目录：`/home/nvidia/Remote_ctrol`，Ubuntu 22.04 / ROS 2 Humble。原 jkbot/JD03 流程和说明保留用于对照。
+
+## KYBOT 导航建图入口
+
+KYBOT 适配只修改本工程，运行时只读加载 `/home/nvidia/kybot_ws/install/setup.bash` 中的 YHS 驱动、消息和机器人模型；`/home/nvidia/Documents/elite_robot_ws` 不参与导航建图，也不需要修改。两个原工作区均不要与本界面重复启动同一套底盘、雷达、EKF、定位或 Nav2。
+
+首次构建：
+
+```bash
+cd /home/nvidia/Remote_ctrol
+bash scripts/install_navigation_deps.sh
+source /opt/ros/humble/setup.bash
+source /home/nvidia/kybot_ws/install/setup.bash
+cd ros2_ws
+colcon build --symlink-install --executor sequential \
+  --packages-select fast_lio_localization fastlio_loop_closure hk_camera ptz_pelco \
+    patrol_interfaces ocr_interfaces robot_common vision_interfaces robot_patrol \
+    detector_node vision_events kybot_nav2 \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release -DDISTRO_ROS=humble -DBUILD_HK_GUI=OFF
+colcon build --symlink-install --executor sequential --packages-up-to kybot_grasp \
+  --cmake-args -DCMAKE_BUILD_TYPE=Release
+cd ..
+bash desktop_ui/scripts/build.sh
+```
+
+启动本地 UI：
+
+```bash
+cd /home/nvidia/Remote_ctrol
+bash desktop_ui/scripts/run.sh
+```
+
+界面“显示方案”提供 FAST-LIO 三维建图、FAST-LIO 定位 / Nav2、SLAM Toolbox 二维建图、AMCL 定位 / Nav2、Cartographer 二维建图和 Cartographer 定位 / Nav2。启动前选择地图前缀，并按现场情况勾选“雷达 / IMU”“底盘驱动”“底盘控制桥”。CAN1 需已按 KYBOT 原配置设为 500 kbit/s 并处于 UP；本适配不执行 sudo 配网。
+
+KYBOT 固定使用 YHS 轮速 + IMU 的 EKF `/odometry/filtered` 和 `odom → base_link`，FAST-LIO/AMCL/Cartographer 分别提供 `map → odom`。二维雷达 `/scan_fe` 在新流程中重映射为 `/scan`。Nav2 `/cmd_vel_auto` 与 UI `/cmd_vel_teleop` 经 `twist_mux` 仲裁后送入 YHS 控制桥；巡航时同时启用 `patrol_guard` 失联锁和急停锁。支持普通 Nav2 点位路线巡航、暂停/继续/取消和返航；录制路网、录制轨迹跟随及对应插件保持禁用。
+
+桌面底部“详情”读取 YHS `/chassis_info_fb`，显示 SOC、电压、电流、剩余容量、温度、BMS 报警、挡位、控制模式和转角。相机页使用本工程构建的 `hk_camera` 与 `ptz_pelco`，支持基础预览、485 云台、镜头变倍和预置位；“设备执勤”仅显示独立云台，不显示气体检测。人脸、行人、车牌及字符识别使用 Orin 的 ONNX Runtime CUDA，禁止静默回退 CPU。网页业务入口已移除。`kybot_grasp` 集成 Elite CS66、Percipio 和三种夹爪，机械臂底座按正装处理；UI 的“机械臂”页支持只读自动识别夹爪及显式抓取命令，不包含巡航自动抓取。
+
+也可以命令行启动，例如：
+
+```bash
+cd /home/nvidia/Remote_ctrol
+source /opt/ros/humble/setup.bash
+source /home/nvidia/kybot_ws/install/setup.bash
+source ros2_ws/install/setup.bash
+source config/ros_domain.sh
+export ROBOT_PROJECT_ROOT=/home/nvidia/Remote_ctrol
+ros2 launch kybot_nav2 kybot_fastlio_mapping.launch.py \
+  pcd_map:=/home/nvidia/Remote_ctrol/maps/fastlio/map.pcd \
+  start_chassis:=true enable_control:=true rviz:=true
+ros2 launch kybot_nav2 kybot_2d_mapping.launch.py \
+  backend:=slam_toolbox start_chassis:=true enable_control:=true rviz:=true
+ros2 launch kybot_nav2 kybot_2d_mapping.launch.py \
+  backend:=cartographer start_chassis:=true enable_control:=true rviz:=true
+```
+
+二维雷达配置目前保留 KYBOT 原启动文件的 `-30°～+30°` 输出范围。若实测二维建图特征不足，先确认雷达硬件可用视场，再只修改本工程的 `kybot_bringup.py`，不要改原工作区。实车首次验证须架车或空旷场地低速进行，依次检查急停、手动、定位、单点导航和地图保存；离线测试不能替代实车验收。
+
+## 原 jkbot/JD03 使用与维护说明
 
 本文件是项目日常操作、构建、配置和排查的总入口。根目录旧版开发计划、交接记录和分散手册已归档，模块内部的操作说明、模型来源及许可文档继续保留。配置和代码以本车实际文件为准；更新另一台车时按文件增量应用，并保留各车硬件、地图和 ROS 通信设置。
 
@@ -58,7 +116,8 @@ export ROBOT_PROJECT_ROOT=/home/jkbot/Remote_ctrol
 | `backend/`、`web/` | FastAPI 业务后台、网页控制台 |
 | `scripts/` | 构建、监控启动、视频、地图维护和验证脚本 |
 | `config/` | 网关、ROS 域及本机业务配置 |
-| `ros2_ws/src/chassis_nav2/` | 统一启动、底盘桥、里程计、Nav2 和控制仲裁 |
+| `ros2_ws/src/chassis_nav2/` | 原 JD03 统一启动、底盘桥、里程计、Nav2 和控制仲裁 |
+| `ros2_ws/src/kybot_nav2/` | KYBOT YHS 三种建图定位、Nav2 和控制适配 |
 | `ros2_ws/src/JD03/` | 厂家底盘驱动及 CAN 接口 |
 | `ros2_ws/src/FAST_LIO_LOCALIZATION_ROS2/` | FAST-LIO 里程计及 PCD 全局定位 |
 | `ros2_ws/src/fastlio_loop_closure/` | 建图关键帧、回环和地图导出，按本车安装包提供 |

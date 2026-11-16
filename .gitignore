@@ -73,3 +73,6 @@ offline_outputs/
 
 # 根目录误生成的 CMake/ament 构建目录
 /build/
+
+# 大体积预训练模型（单文件约 140MB，超 GitHub 限制，不入库）
+ros2_ws/src/kybot_grasp/models/yolov8x-worldv2.pt

@@ -35,7 +35,7 @@ private:
   quint64 selectedPointRevision_ = 0;
   std::function<bool(QString *)> permission_, returnPermission_;
   InspectionTargetMap *view_;
-  QComboBox *points_;
+  QComboBox *points_, *action_;
   QDoubleSpinBox *x_, *y_, *yaw_;
   QCheckBox *inspect_;
   QSpinBox *preset_;

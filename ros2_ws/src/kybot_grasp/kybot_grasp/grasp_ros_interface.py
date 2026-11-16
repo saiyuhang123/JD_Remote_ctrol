@@ -1,0 +1,180 @@
+import time
+
+import rclpy
+from rclpy.callback_groups import ReentrantCallbackGroup
+from geometry_msgs.msg import PoseStamped, WrenchStamped
+from std_msgs.msg import String
+from std_srvs.srv import SetBool, Trigger
+
+
+class GraspRosInterface:
+    def __init__(self, controller):
+        self.controller = controller
+        self.robot = controller.robot
+        self.callback_group = ReentrantCallbackGroup()
+        self.script_pub = self.robot.create_publisher(
+            String, '/script_sender/script_command', 10)
+        self.target_class_pub = self.robot.create_publisher(
+            String, '/yolo/target_class', 10)
+        self.robot.create_subscription(
+            PoseStamped, '/target_object_pose', self._target_callback, 10)
+        self.robot.create_subscription(
+            String, '/qwen/perception_done', self._qwen_done_callback, 10)
+        self.robot.create_subscription(
+            WrenchStamped, '/force_torque_sensor_broadcaster/wrench',
+            self._wrench_callback, 10)
+        self.perception_enable = self.robot.create_client(
+            SetBool, '/vision_perception/set_enabled')
+        self.yolo_perception_enable = self.robot.create_client(
+            SetBool, '/yolo_perception/set_enabled')
+        self.qwen_perception_enable = self.robot.create_client(
+            SetBool, '/qwen_perception/set_enabled')
+        self.vision_backend = self.robot.create_client(
+            Trigger, '/vision_perception/backend')
+        for name, callback in (
+                ('grasp', self._grasp), ('grasp_hold', self._grasp_hold),
+                ('open', self._open), ('close', self._close),
+                ('home', self._home), ('home2', self._home2),
+                ('ready', self._ready), ('place', self._place),
+                ('status', self._status)):
+            self.robot.create_service(
+                Trigger, '/yolo_grasp/' + name, callback,
+                callback_group=self.callback_group)
+
+    def publish_script(self, script):
+        message = String(data=script)
+        self.script_pub.publish(message)
+
+    def set_target_class(self, class_name):
+        self.target_class_pub.publish(String(data=class_name))
+
+    def _target_callback(self, message):
+        position = message.pose.position
+        orientation = message.pose.orientation
+        self.controller.update_target(
+            (position.x, position.y, position.z),
+            (orientation.x, orientation.y, orientation.z, orientation.w))
+
+    def _qwen_done_callback(self, message):
+        self.controller.update_qwen_done(message.data)
+
+    def _wrench_callback(self, message):
+        force = message.wrench.force
+        self.controller.update_force((force.x, force.y, force.z))
+
+    def _grasp(self, _request, response):
+        self.robot.get_logger().info('[服务] 收到抓取指令')
+        response.success, response.message = self.controller.grasp()
+        return response
+
+    def _grasp_hold(self, _request, response):
+        self.robot.get_logger().info('[服务] 收到抓取保持指令 (grasp_hold)')
+        response.success, response.message = self.controller.grasp(release_after=False)
+        return response
+
+    def _open(self, _request, response):
+        self.robot.get_logger().info('[服务] 收到张开指令')
+        result = self.controller.gripper.open()
+        response.success = result is not False
+        response.message = '夹爪张开失败（柔触可能未确认松气）' if result is False else '已张开'
+        return response
+
+    def _close(self, _request, response):
+        self.robot.get_logger().info('[服务] 收到闭合指令')
+        result = self.controller.gripper.close()
+        response.success = result is not False
+        response.message = '夹爪闭合失败' if result is False else '已闭合'
+        return response
+
+    def _home(self, _request, response):
+        self.robot.get_logger().info('[服务] 收到回零指令')
+        self.controller.home()
+        response.success = True
+        response.message = '已回零位'
+        return response
+
+    def _home2(self, _request, response):
+        self.robot.get_logger().info('[服务] 收到回 Home2 指令')
+        self.controller.home2()
+        response.success = True
+        response.message = '已回 Home2 位姿'
+        return response
+
+    def _ready(self, _request, response):
+        self.robot.get_logger().info('[服务] 收到观察位姿指令')
+        self.controller.go_ready()
+        response.success = True
+        response.message = '已到' + self.controller.workflow.observation_label
+        return response
+
+    def _place(self, _request, response):
+        self.robot.get_logger().info('[服务] 收到放置指令')
+        response.success, response.message = self.controller.place()
+        return response
+
+    def _status(self, _request, response):
+        if self.controller.latest_target is None:
+            response.success = False
+            response.message = '无目标（感知节点未检测到物体）'
+        else:
+            target = self.controller.latest_target
+            age = time.time() - self.controller.latest_target_time
+            response.success = True
+            response.message = (
+                f'目标: [{target[0]:.4f}, {target[1]:.4f}, {target[2]:.4f}]（{age:.1f}s 前）')
+        return response
+
+    def set_perception(self, enabled):
+        wait_sec = 60.0 if enabled else 1.0
+        client = None
+        waited = False
+        deadline = time.time() + wait_sec
+        while time.time() < deadline:
+            if self.perception_enable.service_is_ready():
+                client = self.perception_enable
+                break
+            if self.yolo_perception_enable.service_is_ready():
+                client = self.yolo_perception_enable
+                break
+            if not waited:
+                waited = True
+                print(f'   [感知] 正在等待感知节点上线（最多 {int(wait_sec)}s）...')
+            time.sleep(0.2)
+        if client is None:
+            print('   !! 感知开关服务不可用（qwen_vision 切换器或感知节点未启动？）')
+            return False
+        future = client.call_async(SetBool.Request(data=bool(enabled)))
+        start = time.time()
+        while not future.done() and time.time() - start < 3.0:
+            time.sleep(0.02)
+        if not future.done():
+            print('   !! 感知开关服务超时')
+            return False
+        return True
+
+    def get_backend(self):
+        if self.vision_backend.service_is_ready():
+            future = self.vision_backend.call_async(Trigger.Request())
+            deadline = time.time() + 3.0
+            while not future.done() and time.time() < deadline:
+                time.sleep(0.02)
+            if future.done():
+                try:
+                    message = (future.result().message or '').lower()
+                    if 'qwen' in message:
+                        return 'qwen'
+                    if 'yolo' in message:
+                        return 'yolo'
+                except Exception:
+                    pass
+        if (self.qwen_perception_enable.service_is_ready()
+                and not self.yolo_perception_enable.service_is_ready()):
+            return 'qwen'
+        return 'yolo'
+
+    def resend_external_script(self):
+        client = self.robot.create_client(
+            Trigger, '/io_and_status_controller/resend_external_script')
+        if client.wait_for_service(timeout_sec=2.0):
+            future = client.call_async(Trigger.Request())
+            rclpy.spin_until_future_complete(self.robot, future)

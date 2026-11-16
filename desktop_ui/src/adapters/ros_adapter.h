@@ -5,13 +5,16 @@
 #include <memory>
 
 struct RobotSnapshot {
-  bool poseValid = false, speedValid = false, batteryValid = false;
+  bool poseValid = false, speedValid = false, batteryValid = false, chassisValid = false;
   bool estopValid = false, estopped = true, navigationKnown = false, navigationActive = false;
   bool navigationAvailable = false;
   bool guardValid = false, guardReady = false;
   bool patrolInterlockValid = false, patrolLocked = false;
-  QString frame;
+  bool charging = false;
+  QString frame, bmsFault;
+  int gear = -1, controlMode = -1;
   double x = 0., y = 0., yaw = 0., speed = 0., yawRate = 0., battery = 0., voltage = 0.;
+  double current = 0., remainingCapacity = 0., steering = 0., highTemperature = 0., lowTemperature = 0.;
 };
 Q_DECLARE_METATYPE(RobotSnapshot)
 
@@ -53,6 +56,9 @@ public:
   void jogCamera(int command, int speed, bool stop);
   void recognize();
   void saveState(const QString &backend, const QString &prefix);
+  void armCommand(const QString &command);
+  void polishCommand(const QString &command);
+  void setArmTarget(const QString &target);
 signals:
   void snapshot(const RobotSnapshot &value);
   void image(const QImage &value);
@@ -64,6 +70,7 @@ signals:
   void initialPoseRequested(double x, double y, double yaw);
   void message(const QString &text);
   void navigationEvent(const QString &text);
+  void armStatus(const QString &text);
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

@@ -62,6 +62,7 @@ from .recorded_routes.component import RoadComponent
 from .inspection_client import InspectionClient
 from .inspection_prompts import DIGITAL_METER_PROMPT
 from .point_task import point_route
+from .point_action_client import PointActionClient
 
 
 def stamp_from_ns(value: int) -> TimeMsg:
@@ -111,6 +112,7 @@ class PatrolNode(Node):
         self.declare_parameter("database_path", str(default_database))
         self.declare_parameter("map_frame", "map")
         self.declare_parameter("odom_frame", "odom")
+        self.declare_parameter("odom_topic", "/odom")
         self.declare_parameter("base_frame", "base_link")
         self.declare_parameter("point_timeout_sec", 300.0)
         self.declare_parameter("cancel_confirm_timeout_sec", 2.0)
@@ -220,9 +222,11 @@ class PatrolNode(Node):
                                                  callback_group=self._callback_group)
         self._events_pub = self.create_publisher(String, '/patrol/events', 20,
                                                 callback_group=self._callback_group)
-        self.create_subscription(Odometry, "/odom", self._on_odom, qos_profile_sensor_data,
+        self.create_subscription(Odometry, str(self.get_parameter("odom_topic").value),
+                                 self._on_odom, qos_profile_sensor_data,
                                  callback_group=self._callback_group)
-        # Continuous LIO base pose. In wheel_imu mode /odom is the EKF output,
+        # Continuous LIO base pose is optional and only used by recorded roads.
+        # In wheel_imu mode the configured odometry topic is the EKF output,
         # which drifts several percent over a segment; /odom_lio is the LIO
         # pose that the ICP map correction actually refers to.
         self.create_subscription(Odometry, "/odom_lio", self._on_lio_odom, qos_profile_sensor_data,
@@ -299,6 +303,11 @@ class PatrolNode(Node):
         self._inspection_client = InspectionClient(
             self, self._store, callback_group=self._callback_group, pose_provider=self._current_pose,
             motion_pose_provider=self._current_odom_pose)
+        self._point_actions = PointActionClient(self, callback_group=self._callback_group)
+
+    def _depart_point(self, flags=None):
+        self._point_actions.depart(flags=flags)
+        self._inspection_client.depart(flags=flags)
 
     def destroy_node(self):
         inspection = getattr(self, '_inspection_client', None)
@@ -336,6 +345,7 @@ class PatrolNode(Node):
         message.inspection_enabled = bool(point.inspection_enabled)
         message.ptz_preset = int(point.ptz_preset)
         message.recognition_prompt = str(point.recognition_prompt or "")
+        message.action = str(point.action or "")
         return message
 
     def _to_ros_route(self, route) -> PatrolRoute:
@@ -360,6 +370,7 @@ class PatrolNode(Node):
             item.inspection_enabled = bool(step.inspection_enabled)
             item.ptz_preset = int(step.ptz_preset)
             item.recognition_prompt = str(step.recognition_prompt or "")
+            item.action = str(step.action or "")
             message.steps.append(item)
         return message
 
@@ -847,7 +858,7 @@ class PatrolNode(Node):
                 request.point_id, request.map_id, request.name, request.x, request.y,
                 request.yaw, "manual", now_ns(), request.expected_revision,
                 request.inspection_enabled, request.ptz_preset,
-                request.recognition_prompt,
+                request.recognition_prompt, request.action,
             )
             response.point = self._to_ros_point(point)
             response.success = True
@@ -1016,7 +1027,7 @@ class PatrolNode(Node):
             point = self._store.upsert_point(
                 "", map_entry.map_id, request.name, x, y, yaw, "current_pose",
                 stamp_ns, 0, request.inspection_enabled, request.ptz_preset,
-                request.recognition_prompt,
+                request.recognition_prompt, request.action,
             )
             if request.request_id:
                 self._request_cache[request.request_id] = point
@@ -1371,9 +1382,10 @@ class PatrolNode(Node):
                 point_timeout=float(self.get_parameter("point_timeout_sec").value),
                 min_dispatch_interval=float(self.get_parameter("min_dispatch_interval_sec").value),
                 inspection_cb=self._inspection_client.run,
-                inspection_depart_cb=self._inspection_client.depart,
+                inspection_depart_cb=self._depart_point,
                 inspection_finish_cb=self._inspection_client.finish,
                 event_cb=self._notify_event,
+                point_action_cb=self._point_actions.run,
             )
             with self._run_lock:
                 safety_reason = self._safety_interrupt_reason

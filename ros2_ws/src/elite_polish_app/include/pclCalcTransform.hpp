@@ -1,0 +1,855 @@
+#ifndef ysPCLCalcTransform_HPP
+#define ysPCLCalcTransform_HPP
+
+#include <Eigen/Core>
+#include <Eigen/Eigenvalues>
+#include <algorithm>
+#include <string>
+#include <vector>
+#include <pcl/point_types.h>
+#include <pcl/point_cloud.h>
+#include <pcl/common/common.h>
+#include <pcl/common/transforms.h>
+#include <pcl/io/pcd_io.h>
+#include <pcl/filters/crop_box.h>
+#include <pcl/filters/radius_outlier_removal.h>
+#include <pcl/filters/voxel_grid.h>
+#include <pcl/filters/extract_indices.h>
+#include <pcl/segmentation/sac_segmentation.h>
+#include <pcl/common/centroid.h>
+#include <cmath>
+
+class YsPCLCalcTransform
+{
+  public:
+    // A bit of shorthand
+    typedef pcl::PointCloud<pcl::PointXYZ> PointCloud;
+  public:
+
+    YsPCLCalcTransform () 
+    {
+      baseCloud_ = std::make_shared< PointCloud >();
+      targetCloud_ = std::make_shared< PointCloud >();
+      planeCloud_ = std::make_shared< PointCloud >();
+      curveCloud_ = std::make_shared< PointCloud >();
+    }
+    ~YsPCLCalcTransform() {
+    }
+
+    // 逐层检查点云是否为空，任何一层不达标返回 false（调用方中止本次视觉任务）。
+    // 原实现在空云时会产出垃圾坐标系甚至崩溃（savePCDFileBinary 空云抛异常）。
+    bool
+    calc (PointCloud::Ptr &base_cloud, Eigen::Matrix4f &result)
+    {
+      failed_ = false;
+      pcl::copyPointCloud(*base_cloud, *baseCloud_);
+      getTargetCloud();
+      if (targetCloud_->points.size() < 100) {
+        std::cout<<"[calc] FAIL: target cloud too small: "<<targetCloud_->points.size()<<std::endl;
+        return false;
+      }
+      getPlaneFrame();
+      if (failed_) {
+        std::cout<<"[calc] FAIL: plane measure box empty"<<std::endl;
+        return false;
+      }
+      getPlaneCloud();
+      getCurveCloud();
+      if (failed_ || curveCloud_->points.size() < 50) {
+        std::cout<<"[calc] FAIL: curve cloud too small"<<std::endl;
+        return false;
+      }
+      getCurveFrame();
+      resultFrame_.setIdentity();
+      resultFrame_ = (planeFrame_ * curveFrame_);
+      result = resultFrame_;
+      return true;
+    }
+
+    // ---- 可调参数（由 ysCamera3DSolver 从 ROS 参数注入；默认值 = 2026-07-27 标定值）----
+    // 大盒 (base_link 系)
+    Eigen::Vector4f target_box_min{0.520, -0.209, 0.498, 1.0};
+    Eigen::Vector4f target_box_max{0.720,  0.178, 0.740, 1.0};
+    // ---- 动态 ROI 模式（移动平台停车容差扩展）----
+    // fixed:  与旧版完全一致，使用上面的固定 target_box。
+    // cluster: 先在 coarse box 内做多平面分割，按法向/中心先验选出工件平面，
+    //          再围绕候选平面生成局部 ROI 交给后面的精 RANSAC。
+    std::string roi_mode = "fixed";
+    bool dynamic_coarse_box_enabled = false;
+    Eigen::Vector4f dynamic_coarse_box_min{0.0f, 0.0f, 0.0f, 1.0f};
+    Eigen::Vector4f dynamic_coarse_box_max{0.0f, 0.0f, 0.0f, 1.0f};
+    double dynamic_voxel_size = 0.004;                 // 粗分割前降采样
+    double dynamic_plane_distance_threshold = 0.004;   // 粗分割平面距离阈值
+    int dynamic_max_planes = 6;                        // 最多尝试提取几个候选平面
+    int dynamic_min_inliers = 1000;                    // 候选平面最少点数
+    double dynamic_normal_tolerance_deg = 12.0;        // 候选平面法向容差
+    Eigen::Vector3f dynamic_expected_center{0.0f, 0.0f, 0.0f}; // 未设置时用 target_box 中心
+    double dynamic_center_xy_tol = 0.15;               // 候选平面质心 xy 先验容差
+    double dynamic_center_z_tol = 0.06;                // 候选平面质心 z 先验容差
+    double dynamic_roi_xy_padding = 0.010;             // 候选平面 bbox 在 xy 方向的回捞余量
+    double dynamic_roi_z_padding = 0.003;              // z 方向回捞余量（避免捞回地面）
+    bool dynamic_roi_fallback_to_fixed = true;         // cluster 失败后回退固定盒
+    bool dynamic_origin_from_plane_centroid = true;    // cluster 模式用候选平面质心作为 planeFrame 原点
+    // ---- 深度地面差分 ROI（严格模式，失败即停止）----
+    // depth_board_detect_node 从 organized 深度图拟合地面并提取矩形板面，
+    // ysCamera3DSolver 完成手眼变换后注入。非空时直接作为 targetCloud，后续
+    // 精 RANSAC + refit + 覆盖质量门不变；空云时不允许回退到其它平面。
+    PointCloud::Ptr depth_target_cloud;
+    bool depth_axis_from_plane_pca = true;  // 用板面长轴决定扫掠方向，支持平面内旋转
+    std::string roi_actual = "none";  // 本次实际生效的 ROI 分支: depth/cluster/fixed/none
+    // 三测点盒: x/y ±5mm, z 贯通
+    double plane_box_zmin = 0.45, plane_box_zmax = 0.75;
+    double plane_ox = 0.590, plane_oy = -0.120;  // 原点测点
+    double plane_xx = 0.670, plane_xy = -0.010;  // X 轴测点(离机器人更远!)
+    double plane_yx = 0.590, plane_yy =  0.100;  // Y 参考测点
+    // RANSAC 平面拟合。约束法向接近世界 X+，避免把桌面等其它大平面误识别为工件面。
+    bool plane_fit_enabled = true;
+    double plane_fit_distance_threshold = 0.003;
+    int plane_fit_max_iterations = 1000;
+    int plane_fit_min_inliers = 1000;
+    double plane_fit_min_inlier_ratio = 0.15;
+    double plane_fit_max_rms = 0.0025;
+    double plane_fit_max_normal_angle_deg = 10.0;
+    // 2026-08-02 鲁棒化: 第二遍在首遍内点上重拟合(剔除被带入的板边/杂物)，
+    // 以及内点覆盖面校验(内点只是一窄条时角度/位置都会歪，判失败宁可重拍)。
+    bool plane_fit_refit_enabled = true;
+    double plane_fit_min_extent_x = 0.12;  // 内点平面局部x(扫掠向)最小覆盖(m)
+    double plane_fit_min_extent_y = 0.10;  // 内点平面局部y(竖直向)最小覆盖(m)
+    // 2026-08-02: 板子平放在地、法兰向下打磨的布置。期望法向/平面参考默认按旧逻辑
+    // (竖直板: 期望法向=世界X+, 平面参考=world_up_in_base); 模长>0.5 时覆盖。
+    // 正装地面板配置: expected=(0,0,-1)(世界向下), up_ref=(0,1,0)(世界Y)。
+    Eigen::Vector3f plane_expected_normal_override{0.0f, 0.0f, 0.0f};
+    Eigen::Vector3f plane_up_reference_override{0.0f, 0.0f, 0.0f};
+    // 圆弧盒 (平面系)
+    Eigen::Vector4f curve_box_min{-0.08, -0.14, -0.02, 1.0};
+    Eigen::Vector4f curve_box_max{ 0.28,  0.24,  0.02, 1.0};
+    // 圆弧坐标系常数
+    double curve_radius = 0.9306;
+    double curve_center_dz = 1.89539;
+    double curve_tool_offset = 0.18;   // 打磨头伸出法兰长度(m)
+    // 2026-08-01: 工具姿态世界水平化。板面物理垂直但拟合平面因相机/手眼畸变倾斜时，
+    // 强制工具轴 = 世界X+(水平)、扫掠 = 世界Y(水平)、换道 = 世界Z(竖直)。
+    bool tool_align_world = false;
+    Eigen::Vector3f world_up_in_base{0.0f, 0.0f, 1.0f};
+
+    void getTargetCloud() {
+      std::cout<<"base cloud size "<<baseCloud_->points.size()<<std::endl;
+      targetCloud_->clear();
+      roi_actual = "none";
+
+      if (roi_mode == "depth") {
+        // 严格使用地面差分得到的板面云（已经转换到 base 系）。识别失败必须
+        // 保持 targetCloud 为空并让上层中止，禁止 cluster 把同法向地面当成板。
+        if (depth_target_cloud && depth_target_cloud->points.size() > 100) {
+          pcl::copyPointCloud(*depth_target_cloud, *targetCloud_);
+          roi_actual = "depth";
+          std::cout<<"[roi] depth mode succeeded, board target cloud size "
+                   <<targetCloud_->points.size()<<std::endl;
+          return;
+        }
+        std::cout<<"[roi] FAIL-CLOSED: depth mode has no valid board cloud; "
+                   "cluster/fixed fallback disabled"<<std::endl;
+        return;
+      } else if (roi_mode == "cluster") {
+        if (getTargetCloudCluster()) {
+          roi_actual = "cluster";
+          std::cout<<"[roi] cluster mode succeeded, dynamic target cloud size "
+                   <<targetCloud_->points.size()<<std::endl;
+          return;
+        }
+        std::cout<<"[roi] cluster mode failed; fallback_to_fixed="
+                 <<(dynamic_roi_fallback_to_fixed ? "true" : "false")<<std::endl;
+        if (!dynamic_roi_fallback_to_fixed) {
+          return;
+        }
+      }
+
+      std::cout<<"[roi] using fixed target box"<<std::endl;
+      roi_actual = "fixed";
+      ///---------------直通滤波
+      pcl::CropBox<pcl::PointXYZ> boxFilter;
+      boxFilter.setMin(target_box_min);
+      boxFilter.setMax(target_box_max);
+      boxFilter.setInputCloud(baseCloud_);
+      boxFilter.filter(*targetCloud_);
+      std::cout<<"target cloud size "<<targetCloud_->points.size()<<std::endl;
+    }
+
+    // 移动平台扩展模式：粗分割找候选工件平面，再用候选平面 bbox 从原始全分辨率
+    // 点云中回捞局部 ROI。后面的 getPlaneFrame() 仍执行原来的精 RANSAC + 质量门。
+    bool getTargetCloudCluster() {
+      if (!dynamic_coarse_box_enabled) {
+        std::cout<<"[roi] cluster mode requested but dynamic_coarse_box not configured"<<std::endl;
+        return false;
+      }
+
+      pcl::CropBox<pcl::PointXYZ> coarseBox;
+      coarseBox.setMin(dynamic_coarse_box_min);
+      coarseBox.setMax(dynamic_coarse_box_max);
+      coarseBox.setInputCloud(baseCloud_);
+      PointCloud::Ptr coarseCloud(new PointCloud);
+      coarseBox.filter(*coarseCloud);
+      std::cout<<"[roi] coarse cloud size "<<coarseCloud->points.size()<<std::endl;
+      if (coarseCloud->points.size() < 200) {
+        std::cout<<"[roi] FAIL: coarse cloud too small"<<std::endl;
+        return false;
+      }
+
+      PointCloud::Ptr searchCloud(new PointCloud);
+      if (dynamic_voxel_size > 1e-6) {
+        pcl::VoxelGrid<pcl::PointXYZ> voxel;
+        voxel.setInputCloud(coarseCloud);
+        voxel.setLeafSize(static_cast<float>(dynamic_voxel_size),
+                          static_cast<float>(dynamic_voxel_size),
+                          static_cast<float>(dynamic_voxel_size));
+        voxel.filter(*searchCloud);
+      } else {
+        pcl::copyPointCloud(*coarseCloud, *searchCloud);
+      }
+      std::cout<<"[roi] coarse voxel cloud size "<<searchCloud->points.size()<<std::endl;
+      if (searchCloud->points.size() < 100) {
+        std::cout<<"[roi] FAIL: voxel cloud too small"<<std::endl;
+        return false;
+      }
+
+      const Eigen::Vector3f expected_normal =
+        (plane_expected_normal_override.norm() > 0.5f)
+          ? plane_expected_normal_override.normalized()
+          : expectedWorldX();
+      if (expected_normal.norm() < 1e-6f) {
+        std::cout<<"[roi] FAIL: invalid expected normal"<<std::endl;
+        return false;
+      }
+
+      Eigen::Vector3f expected_center = dynamic_expected_center;
+      if (expected_center.norm() < 1e-6f) {
+        expected_center = Eigen::Vector3f(
+          (target_box_min.x() + target_box_max.x()) * 0.5f,
+          (target_box_min.y() + target_box_max.y()) * 0.5f,
+          (target_box_min.z() + target_box_max.z()) * 0.5f);
+      }
+      std::cout<<"[roi] expected center=("<<expected_center.x()
+               <<","<<expected_center.y()<<","<<expected_center.z()<<")"<<std::endl;
+
+      PointCloud::Ptr remaining(new PointCloud);
+      pcl::copyPointCloud(*searchCloud, *remaining);
+      PointCloud::Ptr bestPlane(new PointCloud);
+      int bestInliers = 0;
+      double bestScore = -1.0;
+
+      const double eps_angle_rad =
+        dynamic_normal_tolerance_deg * 3.14159265358979323846 / 180.0;
+
+      for (int i = 0; i < dynamic_max_planes && remaining->points.size() > 100; ++i) {
+        pcl::SACSegmentation<pcl::PointXYZ> seg;
+        pcl::PointIndices::Ptr inliers(new pcl::PointIndices);
+        pcl::ModelCoefficients::Ptr coeff(new pcl::ModelCoefficients);
+        seg.setOptimizeCoefficients(true);
+        seg.setModelType(pcl::SACMODEL_PERPENDICULAR_PLANE);
+        seg.setMethodType(pcl::SAC_RANSAC);
+        seg.setAxis(expected_normal);
+        seg.setEpsAngle(static_cast<double>(eps_angle_rad));
+        seg.setDistanceThreshold(dynamic_plane_distance_threshold);
+        seg.setMaxIterations(plane_fit_max_iterations);
+        seg.setInputCloud(remaining);
+        seg.segment(*inliers, *coeff);
+
+        if (coeff->values.size() < 4 || inliers->indices.empty()) {
+          std::cout<<"[roi] no more plane candidates after "<<i<<" extraction(s)"<<std::endl;
+          break;
+        }
+
+        PointCloud::Ptr planeCloud(new PointCloud);
+        PointCloud::Ptr restCloud(new PointCloud);
+        pcl::ExtractIndices<pcl::PointXYZ> extract;
+        extract.setInputCloud(remaining);
+        extract.setIndices(inliers);
+        extract.setNegative(false);
+        extract.filter(*planeCloud);
+        extract.setNegative(true);
+        extract.filter(*restCloud);
+        remaining = restCloud;
+
+        Eigen::Vector3f n(coeff->values[0], coeff->values[1], coeff->values[2]);
+        const float nl = n.norm();
+        if (nl < 1e-6f) {
+          continue;
+        }
+        n /= nl;
+        if (n.dot(expected_normal) < 0.0f) {
+          n = -n;
+        }
+        const float ndot = std::max(-1.0f, std::min(1.0f, n.dot(expected_normal)));
+        const double angleDeg = std::acos(ndot) * 180.0 / 3.14159265358979323846;
+
+        Eigen::Vector4f centroid4;
+        pcl::compute3DCentroid(*planeCloud, centroid4);
+        const Eigen::Vector3f centroid = centroid4.head<3>();
+        const double cdist_xy = std::hypot(centroid.x() - expected_center.x(),
+                                           centroid.y() - expected_center.y());
+        const double cdist_z = std::fabs(centroid.z() - expected_center.z());
+
+        const bool accepted = planeCloud->points.size() >= static_cast<size_t>(dynamic_min_inliers)
+          && angleDeg <= dynamic_normal_tolerance_deg
+          && cdist_xy <= dynamic_center_xy_tol
+          && cdist_z <= dynamic_center_z_tol;
+
+        // 中心先验作为软权重：在都满足硬门槛的候选平面中，优先选离先验中心近且大的板面，
+        // 避免粗框内地面/墙面等同法向大平面抢走工件平面。
+        const double score = accepted
+          ? static_cast<double>(planeCloud->points.size())
+            * std::exp(-0.5 * (cdist_xy / std::max(1e-3, dynamic_center_xy_tol)) *
+                            (cdist_xy / std::max(1e-3, dynamic_center_xy_tol))
+                       -0.5 * (cdist_z / std::max(1e-3, dynamic_center_z_tol)) *
+                            (cdist_z / std::max(1e-3, dynamic_center_z_tol)))
+          : -1.0;
+
+        std::cout<<"[roi] candidate "<<i<<": inliers="<<planeCloud->points.size()
+                 <<" angle="<<angleDeg<<"deg center=("
+                 <<centroid.x()<<","<<centroid.y()<<","<<centroid.z()
+                 <<") dxy="<<cdist_xy<<" dz="<<cdist_z
+                 <<" score="<<score
+                 <<(accepted ? " ACCEPTED" : " rejected")<<std::endl;
+
+        if (accepted && score > bestScore) {
+          bestScore = score;
+          bestInliers = static_cast<int>(planeCloud->points.size());
+          bestPlane = planeCloud;
+        }
+      }
+
+      if (!bestPlane || bestPlane->points.empty()) {
+        std::cout<<"[roi] FAIL: no acceptable workpiece plane candidate"<<std::endl;
+        return false;
+      }
+
+      std::cout<<"[roi] selected candidate: inliers="<<bestInliers
+               <<" score="<<bestScore<<std::endl;
+      pcl::PointXYZ bmin, bmax;
+      pcl::getMinMax3D(*bestPlane, bmin, bmax);
+      const Eigen::Vector4f dynMin(
+        bmin.x - static_cast<float>(dynamic_roi_xy_padding),
+        bmin.y - static_cast<float>(dynamic_roi_xy_padding),
+        bmin.z - static_cast<float>(dynamic_roi_z_padding), 1.0f);
+      const Eigen::Vector4f dynMax(
+        bmax.x + static_cast<float>(dynamic_roi_xy_padding),
+        bmax.y + static_cast<float>(dynamic_roi_xy_padding),
+        bmax.z + static_cast<float>(dynamic_roi_z_padding), 1.0f);
+      std::cout<<"[roi] best candidate bbox: min=("
+               <<dynMin.x()<<","<<dynMin.y()<<","<<dynMin.z()
+               <<") max=("<<dynMax.x()<<","<<dynMax.y()<<","<<dynMax.z()<<")"<<std::endl;
+
+      pcl::CropBox<pcl::PointXYZ> dynBox;
+      dynBox.setMin(dynMin);
+      dynBox.setMax(dynMax);
+      dynBox.setInputCloud(baseCloud_);
+      dynBox.filter(*targetCloud_);
+      pcl::io::savePCDFileBinary("dynamic_plane_candidate.pcd", *bestPlane);
+      std::cout<<"[roi] dynamic target cloud size "<<targetCloud_->points.size()<<std::endl;
+      return targetCloud_->points.size() > 100;
+    }
+
+    Eigen::Vector3f expectedWorldX() const {
+      Eigen::Vector3f wup = world_up_in_base;
+      if (wup.norm() < 1e-6f) {
+        return Eigen::Vector3f::Zero();
+      }
+      wup.normalize();
+      Eigen::Vector3f world_y = Eigen::Vector3f(0, 1, 0)
+        - Eigen::Vector3f(0, 1, 0).dot(wup) * wup;
+      if (world_y.norm() < 1e-6f) {
+        return Eigen::Vector3f::Zero();
+      }
+      world_y.normalize();
+      Eigen::Vector3f world_x = world_y.cross(wup);
+      world_x.normalize();
+      return world_x;
+    }
+
+    // 单趟 RANSAC 拟合 + 全部质量门(内点数/比例/法向角/RMS)。
+    // tag 用于日志区分 pass1/pass2；成功返回 true 并填好输出参数。
+    bool fitPlaneOnce(PointCloud::Ptr input, const Eigen::Vector3f &expected_normal,
+        double max_angle_deg,
+        Eigen::Vector3f &normal_out, float &d_out, PointCloud::Ptr &inlier_cloud_out,
+        double &rms_out, double &ratio_out, double &angle_out, const char *tag) {
+      pcl::SACSegmentation<pcl::PointXYZ> segmentation;
+      pcl::PointIndices::Ptr inliers(new pcl::PointIndices);
+      pcl::ModelCoefficients::Ptr coefficients(new pcl::ModelCoefficients);
+      segmentation.setOptimizeCoefficients(true);
+      segmentation.setModelType(pcl::SACMODEL_PERPENDICULAR_PLANE);
+      segmentation.setMethodType(pcl::SAC_RANSAC);
+      segmentation.setAxis(expected_normal);
+      segmentation.setEpsAngle(
+        max_angle_deg * 3.14159265358979323846 / 180.0);
+      segmentation.setDistanceThreshold(plane_fit_distance_threshold);
+      segmentation.setMaxIterations(plane_fit_max_iterations);
+      segmentation.setInputCloud(input);
+      segmentation.segment(*inliers, *coefficients);
+
+      if (coefficients->values.size() < 4 || inliers->indices.empty()) {
+        std::cout<<"[plane fit] "<<tag<<" FAIL: RANSAC found no constrained plane"<<std::endl;
+        return false;
+      }
+
+      const double ratio = static_cast<double>(inliers->indices.size())
+        / static_cast<double>(input->points.size());
+      if (static_cast<int>(inliers->indices.size()) < plane_fit_min_inliers
+          || ratio < plane_fit_min_inlier_ratio) {
+        std::cout<<"[plane fit] "<<tag<<" FAIL: insufficient inliers="<<inliers->indices.size()
+                 <<" ratio="<<ratio
+                 <<" required="<<plane_fit_min_inliers<<"/"<<plane_fit_min_inlier_ratio
+                 <<std::endl;
+        return false;
+      }
+
+      Eigen::Vector3f normal(
+        coefficients->values[0], coefficients->values[1], coefficients->values[2]);
+      const float normal_length = normal.norm();
+      if (normal_length < 1e-6f) {
+        std::cout<<"[plane fit] "<<tag<<" FAIL: zero normal"<<std::endl;
+        return false;
+      }
+      normal /= normal_length;
+      float plane_d = coefficients->values[3] / normal_length;
+      if (normal.dot(expected_normal) < 0.0f) {
+        normal = -normal;
+        plane_d = -plane_d;
+      }
+
+      const float normal_dot = std::max(-1.0f,
+        std::min(1.0f, normal.dot(expected_normal)));
+      const double angle_deg =
+        std::acos(normal_dot) * 180.0 / 3.14159265358979323846;
+      if (!std::isfinite(angle_deg) || angle_deg > max_angle_deg) {
+        std::cout<<"[plane fit] "<<tag<<" FAIL: normal angle="<<angle_deg
+                 <<"deg exceeds "<<max_angle_deg<<"deg"<<std::endl;
+        return false;
+      }
+
+      double squared_distance_sum = 0.0;
+      PointCloud::Ptr fitted_plane(new PointCloud);
+      fitted_plane->reserve(inliers->indices.size());
+      for (const int index : inliers->indices) {
+        if (index < 0 || static_cast<size_t>(index) >= input->points.size()) {
+          continue;
+        }
+        const auto &point = input->points[static_cast<size_t>(index)];
+        const double distance = normal.x() * point.x + normal.y() * point.y
+          + normal.z() * point.z + plane_d;
+        squared_distance_sum += distance * distance;
+        fitted_plane->push_back(point);
+      }
+      if (fitted_plane->empty()) {
+        std::cout<<"[plane fit] "<<tag<<" FAIL: all inlier indices invalid"<<std::endl;
+        return false;
+      }
+      const double rms = std::sqrt(
+        squared_distance_sum / static_cast<double>(fitted_plane->size()));
+      if (!std::isfinite(rms) || rms > plane_fit_max_rms) {
+        std::cout<<"[plane fit] "<<tag<<" FAIL: RMS="<<rms
+                 <<"m exceeds "<<plane_fit_max_rms<<"m"<<std::endl;
+        return false;
+      }
+
+      normal_out = normal;
+      d_out = plane_d;
+      inlier_cloud_out = fitted_plane;
+      rms_out = rms;
+      ratio_out = ratio;
+      angle_out = angle_deg;
+      return true;
+    }
+
+    void getPlaneFrame() {
+      if (!plane_fit_enabled) {
+        std::cout<<"[plane fit] disabled, using legacy three-box frame"<<std::endl;
+        getPlaneFrameThreePoint();
+        return;
+      }
+
+      // 期望法向: 默认旧逻辑(竖直板=世界X+); 地面板等布置用 override 注入(如世界向下)。
+      const Eigen::Vector3f expected_normal =
+        (plane_expected_normal_override.norm() > 0.5f)
+          ? plane_expected_normal_override.normalized()
+          : expectedWorldX();
+      if (expected_normal.norm() < 1e-6f) {
+        std::cout<<"[plane fit] FAIL: invalid expected normal / world_up_in_base"<<std::endl;
+        failed_ = true;
+        return;
+      }
+      // 平面参考向(决定扫掠/换道方向): 默认 world_up_in_base; 法向竖直时它会退化,
+      // 地面板必须用 override 注入水平参考(如世界Y)。
+      const Eigen::Vector3f up_reference =
+        (plane_up_reference_override.norm() > 0.5f)
+          ? plane_up_reference_override
+          : world_up_in_base;
+
+      // 第一遍: 在固定裁剪框点云上拟合
+      Eigen::Vector3f normal;
+      float plane_d = 0.0f;
+      PointCloud::Ptr fitted_plane(new PointCloud);
+      double rms = 0.0, inlier_ratio = 0.0, normal_angle_deg = 0.0;
+      if (!fitPlaneOnce(targetCloud_, expected_normal, plane_fit_max_normal_angle_deg,
+                        normal, plane_d, fitted_plane,
+                        rms, inlier_ratio, normal_angle_deg, "pass1")) {
+        failed_ = true;
+        return;
+      }
+
+      // 2026-08-02 鲁棒化: 第二遍在首遍内点上重拟合。首遍若被板边窄条/杂物带歪,
+      // 离面点在重拟合时被剔掉; 重拟合不过质量门则回退首遍结果, 不会更差。
+      if (plane_fit_refit_enabled && fitted_plane->size() >= 100) {
+        Eigen::Vector3f normal2;
+        float d2 = 0.0f;
+        PointCloud::Ptr fitted2(new PointCloud);
+        double rms2 = 0.0, ratio2 = 0.0, angle2 = 0.0;
+        if (fitPlaneOnce(fitted_plane, expected_normal, plane_fit_max_normal_angle_deg,
+                         normal2, d2, fitted2,
+                         rms2, ratio2, angle2, "pass2")) {
+          normal = normal2; plane_d = d2; fitted_plane = fitted2;
+          rms = rms2; inlier_ratio = ratio2; normal_angle_deg = angle2;
+          std::cout<<"[plane fit] pass2 refit accepted: inliers="<<fitted2->size()
+                   <<" RMS="<<rms2<<"m"<<std::endl;
+        } else {
+          std::cout<<"[plane fit] pass2 refit rejected, keep pass1"<<std::endl;
+        }
+      }
+
+      // 默认局部轴由世界参考方向确定；depth 模式稍后可用矩形板面 PCA 长轴
+      // 覆盖 plane_x，使停车/放件产生的平面内旋转也能被跟随。
+      Eigen::Vector3f default_plane_y = up_reference;
+      default_plane_y.normalize();
+      default_plane_y -= default_plane_y.dot(normal) * normal;
+      if (default_plane_y.norm() < 1e-6f) {
+        std::cout<<"[plane fit] FAIL: world-up projection degenerates"<<std::endl;
+        failed_ = true;
+        return;
+      }
+      default_plane_y.normalize();
+      Eigen::Vector3f default_plane_x = default_plane_y.cross(normal);
+      default_plane_x.normalize();
+      Eigen::Vector3f plane_x = default_plane_x;
+      Eigen::Vector3f plane_y = normal.cross(plane_x);
+      plane_y.normalize();
+
+      if (roi_actual == "depth" && depth_axis_from_plane_pca
+          && fitted_plane->size() >= 100) {
+        Eigen::Vector4f pca_centroid;
+        pcl::compute3DCentroid(*fitted_plane, pca_centroid);
+        Eigen::Matrix3f covariance = Eigen::Matrix3f::Zero();
+        for (const auto &p : fitted_plane->points) {
+          const Eigen::Vector3f delta = p.getVector3fMap() - pca_centroid.head<3>();
+          covariance.noalias() += delta * delta.transpose();
+        }
+        covariance /= static_cast<float>(fitted_plane->size());
+        Eigen::SelfAdjointEigenSolver<Eigen::Matrix3f> eig(covariance);
+        if (eig.info() == Eigen::Success) {
+          Eigen::Vector3f long_axis = eig.eigenvectors().col(2);
+          long_axis -= long_axis.dot(normal) * normal;
+          const float major = eig.eigenvalues()(2);
+          const float minor = eig.eigenvalues()(1);
+          const float axis_ratio = major / std::max(1e-9f, minor);
+          if (long_axis.norm() > 1e-6f && axis_ratio >= 1.30f) {
+            long_axis.normalize();
+            if (long_axis.dot(default_plane_x) < 0.0f) {
+              long_axis = -long_axis;
+            }
+            plane_x = long_axis;
+            plane_y = normal.cross(plane_x).normalized();
+            std::cout<<"[plane fit] depth PCA axis accepted: variance_ratio="
+                     <<axis_ratio<<" x_base=("<<plane_x.x()<<","<<plane_x.y()
+                     <<","<<plane_x.z()<<")"<<std::endl;
+          } else {
+            std::cout<<"[plane fit] depth PCA axis rejected: variance_ratio="
+                     <<axis_ratio<<"; keep configured reference"<<std::endl;
+          }
+        }
+      }
+
+      // 2026-08-02 内点覆盖面校验: 内点数量够但只是一窄条(板边/棱)时角度位置都会歪,
+      // 此前只查数量不查形状直接放行。用 1%/99% 分位边界抗飞点, 不足判失败宁可重拍。
+      {
+        Eigen::Vector4f extent_centroid;
+        pcl::compute3DCentroid(*fitted_plane, extent_centroid);
+        std::vector<float> us, vs;
+        us.reserve(fitted_plane->size());
+        vs.reserve(fitted_plane->size());
+        for (const auto &p : fitted_plane->points) {
+          const Eigen::Vector3f d = p.getVector3fMap() - extent_centroid.head<3>();
+          us.push_back(d.dot(plane_x));
+          vs.push_back(d.dot(plane_y));
+        }
+        auto pct = [](std::vector<float>& v, float q) {
+          size_t k = std::min(v.size() - 1, (size_t)(q * v.size()));
+          std::nth_element(v.begin(), v.begin() + k, v.end());
+          return v[k];
+        };
+        const float extent_x = pct(us, 0.99f) - pct(us, 0.01f);
+        const float extent_y = pct(vs, 0.99f) - pct(vs, 0.01f);
+        if (extent_x < plane_fit_min_extent_x || extent_y < plane_fit_min_extent_y) {
+          std::cout<<"[plane fit] FAIL: inlier extent too small: x="<<extent_x
+                   <<"m y="<<extent_y<<"m required="
+                   <<plane_fit_min_extent_x<<"/"<<plane_fit_min_extent_y
+                   <<"m (narrow strip, likely board edge/clutter)"<<std::endl;
+          failed_ = true;
+          return;
+        }
+        std::cout<<"[plane fit] inlier extent: x="<<extent_x<<"m y="<<extent_y<<"m"<<std::endl;
+      }
+
+      Eigen::Vector4f centroid4;
+      pcl::compute3DCentroid(*fitted_plane, centroid4);
+      // fixed 模式：沿用原 plane_point_o 的 x/y 作为轨迹局部原点锚点，再正交投影到
+      // 拟合平面，使现有 curve_box 的局部坐标范围不因内点质心而整体漂移。
+      // cluster 模式：工件可能随停车误差整体平移，原点直接取本次拟合平面质心，
+      // 让 curve_box 跟着工件走（要求 curve_box 是围绕板面中心标定的）。
+      // depth/cluster 实际生效时都跟随本次板面质心；fixed 才使用旧锚点。
+      Eigen::Vector3f origin_guess;
+      if ((roi_actual == "cluster" || roi_actual == "depth")
+          && dynamic_origin_from_plane_centroid) {
+        origin_guess = centroid4.head<3>();
+        std::cout<<"[plane fit] "<<roi_actual<<" mode: origin from fitted plane centroid=("
+                 <<origin_guess.x()<<","<<origin_guess.y()<<","<<origin_guess.z()<<")"<<std::endl;
+      } else {
+        origin_guess = Eigen::Vector3f(
+          static_cast<float>(plane_ox), static_cast<float>(plane_oy), centroid4.z());
+      }
+      Eigen::Vector3f origin = origin_guess
+        - (normal.dot(origin_guess) + plane_d) * normal;
+
+      // plane_x/plane_y/normal 已在覆盖面校验前按同一套约定算好
+      Eigen::Matrix3f rotation;
+      rotation.col(0) = plane_x;  // 单行扫掠方向，接近世界 Y
+      rotation.col(1) = plane_y;  // 换道方向，接近世界竖直向上
+      rotation.col(2) = normal;   // 工具 Z+/压入方向，指向工件内部
+      planeFrame_.setIdentity();
+      planeFrame_.topLeftCorner<3,3>() = rotation;
+      planeFrame_.block<3,1>(0,3) = origin;
+
+      pcl::io::savePCDFileBinary("plane_fit_inliers.pcd", *fitted_plane);
+      Eigen::Vector3f rpy = rotation.eulerAngles(2, 1, 0);
+      std::cout<<"[plane fit] OK: inliers="<<fitted_plane->size()
+               <<"/"<<targetCloud_->size()<<" ratio="<<inlier_ratio
+               <<" RMS="<<rms<<"m angle_to_world_x="<<normal_angle_deg<<"deg"<<std::endl;
+      std::cout<<"[plane fit] normal_base=("<<normal.x()<<","<<normal.y()<<","<<normal.z()
+               <<") origin_base=("<<origin.x()<<","<<origin.y()<<","<<origin.z()<<")"<<std::endl;
+      std::cout<<"[plane fit] frame RPY=("<<rpy[2]<<","<<rpy[1]<<","<<rpy[0]<<")"<<std::endl;
+    }
+
+    void getPlaneFrameThreePoint() {
+      // 三测点在工件平面上拉开大三角，盒 x/y ±5mm、z 贯通。
+      // 点序约定: X测点必须在"离机器人更远"的位置，使 法向=(X-O)×(Y-O) 指向工件内部！
+      //origin
+      pcl::PointXYZ minO, maxO, midO;
+      minO.x = plane_ox-0.005;
+      minO.y = plane_oy-0.005;
+      minO.z = plane_box_zmin;
+      maxO.x = plane_ox+0.005;
+      maxO.y = plane_oy+0.005;
+      maxO.z = plane_box_zmax;
+      midO = getBoxCloudCenter(targetCloud_, minO, maxO);
+      std::cout<<"plane origin x "<<midO.x<<" y "<<midO.y<<" z "<<midO.z<<std::endl;
+      pcl::PointXYZ minX, maxX, midX;
+      minX.x = plane_xx-0.005;
+      minX.y = plane_xy-0.005;
+      minX.z = plane_box_zmin;
+      maxX.x = plane_xx+0.005;
+      maxX.y = plane_xy+0.005;
+      maxX.z = plane_box_zmax;
+      midX = getBoxCloudCenter(targetCloud_, minX, maxX);
+      std::cout<<"plane x axis x "<<midX.x<<" y "<<midX.y<<" z "<<midX.z<<std::endl;
+      pcl::PointXYZ minY, maxY, midY;
+      minY.x = plane_yx-0.005;
+      minY.y = plane_yy-0.005;
+      minY.z = plane_box_zmin;
+      maxY.x = plane_yx+0.005;
+      maxY.y = plane_yy+0.005;
+      maxY.z = plane_box_zmax;
+      midY = getBoxCloudCenter(targetCloud_, minY, maxY);
+      std::cout<<"plane y axis x "<<midY.x<<" y "<<midY.y<<" z "<<midY.z<<std::endl;
+
+      //cal frame
+      Eigen::Vector3d xVect;
+      xVect[0] = midX.x-midO.x;
+      xVect[1] = midX.y-midO.y;
+      xVect[2] = midX.z-midO.z;
+      Eigen::Vector3d yVect;
+      yVect[0] = midY.x-midO.x;
+      yVect[1] = midY.y-midO.y;
+      yVect[2] = midY.z-midO.z;
+
+      Eigen::Vector3d xAxis = xVect;
+      Eigen::Vector3d refAxis = yVect;
+      xAxis.normalize();
+      refAxis.normalize();
+
+      Eigen::Vector3d zAxis = xAxis.cross(refAxis);
+      zAxis.normalize();
+      Eigen::Vector3d yAxis = zAxis.cross(xAxis);
+      yAxis.normalize();
+
+      Eigen::Matrix3d rotation;
+
+      rotation.col(0) = xAxis;
+      rotation.col(1) = yAxis;
+      rotation.col(2) = zAxis;
+
+      Eigen::Vector3d rpy;
+      rpy = rotation.eulerAngles(2, 1, 0);
+      std::cout<<"plane RPY x "<<rpy[2]<<" y "<<rpy[1]<<" z "<<rpy[0]<<std::endl;
+      double rx = rpy[2];
+      double ry = rpy[1];
+      double rz = rpy[0];
+
+      planeFrame_.setIdentity();
+      planeFrame_ = (Eigen::Translation3f(midO.x, midO.y, midO.z)
+          * Eigen::AngleAxisf(rz, Eigen::Vector3f::UnitZ())
+          * Eigen::AngleAxisf(ry, Eigen::Vector3f::UnitY())
+          * Eigen::AngleAxisf(rx, Eigen::Vector3f::UnitX())
+          ).matrix();
+    }
+
+    pcl::PointXYZ getBoxCloudCenter(PointCloud::Ptr input, pcl::PointXYZ min, pcl::PointXYZ max) {
+      pcl::PointCloud<pcl::PointXYZ>::Ptr tmpCloud = std::make_shared< pcl::PointCloud<pcl::PointXYZ> >();
+      tmpCloud->clear();
+      ///---------------直通滤波
+      pcl::CropBox<pcl::PointXYZ> boxFilter;
+      boxFilter.setMin(Eigen::Vector4f(min.x, min.y, min.z, 1.0));
+      boxFilter.setMax(Eigen::Vector4f(max.x, max.y, max.z, 1.0));
+      boxFilter.setInputCloud(input);
+      boxFilter.filter(*tmpCloud);
+      std::cout<<"tmp cloud size "<<tmpCloud->points.size()<<std::endl;
+
+      pcl::PointCloud<pcl::PointXYZ>::Ptr resultCloud = std::make_shared< pcl::PointCloud<pcl::PointXYZ> >();
+      resultCloud->clear();
+      if (tmpCloud->points.empty()) {
+        std::cout<<"[getBoxCloudCenter] FAIL: box empty"<<std::endl;
+        failed_ = true;
+        return pcl::PointXYZ(0, 0, 0);
+      }
+      ///---------------统计滤波
+      pcl::RadiusOutlierRemoval<pcl::PointXYZ> radFilter;
+      radFilter.setInputCloud(tmpCloud);
+      radFilter.setRadiusSearch(0.005);
+      radFilter.setMinNeighborsInRadius(2);//
+      radFilter.filter(*resultCloud);
+      std::cout<<"reslut cloud size "<<resultCloud->points.size()<<std::endl;
+
+      pcl::PointXYZ minD, maxD, midD(0, 0, 0);
+      if (resultCloud->points.empty()) {
+        std::cout<<"[getBoxCloudCenter] FAIL: cloud empty after outlier removal"<<std::endl;
+        failed_ = true;
+        return midD;
+      }
+      pcl::getMinMax3D(*resultCloud, minD, maxD);
+      midD.x = (minD.x+maxD.x)/2;
+      midD.y = (minD.y+maxD.y)/2;
+      midD.z = (minD.z+maxD.z)/2;
+      return midD;
+    }
+
+    void getPlaneCloud() {
+      planeCloud_->clear();
+      pcl::transformPointCloud (*targetCloud_, *planeCloud_, planeFrame_.inverse());
+      if (planeCloud_->points.size() > 0)
+        pcl::io::savePCDFileBinary ("plane_trans.pcd", *planeCloud_);
+    }
+
+    void getCurveCloud() {
+      pcl::PointCloud<pcl::PointXYZ>::Ptr tmpCloud = std::make_shared< pcl::PointCloud<pcl::PointXYZ> >();
+      tmpCloud->clear();
+      ///---------------直通滤波
+      // 圆弧盒(平面系下圈打磨特征区域)
+      pcl::CropBox<pcl::PointXYZ> boxFilter;
+      boxFilter.setMin(curve_box_min);
+      boxFilter.setMax(curve_box_max);
+      boxFilter.setInputCloud(planeCloud_);
+      boxFilter.filter(*tmpCloud);
+      std::cout<<"curve box cloud size "<<tmpCloud->points.size()<<std::endl;
+      if (tmpCloud->points.empty()) {
+        std::cout<<"[getCurveCloud] FAIL: curve box empty"<<std::endl;
+        failed_ = true;
+        return;
+      }
+
+      curveCloud_->clear();
+      ///---------------统计滤波
+      pcl::RadiusOutlierRemoval<pcl::PointXYZ> radFilter;
+      radFilter.setInputCloud(tmpCloud);
+      radFilter.setRadiusSearch(0.002);
+      radFilter.setMinNeighborsInRadius(2);//
+      radFilter.filter(*curveCloud_);
+      std::cout<<"curve raduis cloud size "<<curveCloud_->points.size()<<std::endl;
+      if (curveCloud_->points.size() > 0)
+        pcl::io::savePCDFileBinary ("curve_plane.pcd", *curveCloud_);
+    }
+
+    void getCurveFrame() {
+      // 用 2%~98% 分位数边界代替裸 min/max：盒面边缘的飞点会拉扯包围盒
+      // （实测挪 5cm 测出 4~7cm 抖动），分位数边界对少量离群点不敏感。
+      std::vector<float> xs, ys, zs;
+      xs.reserve(curveCloud_->points.size());
+      ys.reserve(curveCloud_->points.size());
+      zs.reserve(curveCloud_->points.size());
+      for (const auto& p : curveCloud_->points) {
+        xs.push_back(p.x); ys.push_back(p.y); zs.push_back(p.z);
+      }
+      auto pct = [](std::vector<float>& v, float q) {
+        size_t k = std::min(v.size() - 1, (size_t)(q * v.size()));
+        std::nth_element(v.begin(), v.begin() + k, v.end());
+        return v[k];
+      };
+      pcl::PointXYZ min, max, mid;
+      min.x = pct(xs, 0.02f);  max.x = pct(xs, 0.98f);
+      min.y = pct(ys, 0.02f);  max.y = pct(ys, 0.98f);
+      min.z = pct(zs, 0.02f);  max.z = pct(zs, 0.98f);
+      mid.x = (min.x+max.x)/2;
+      mid.y = (min.y+max.y)/2;
+      mid.z = (min.z+max.z)/2;
+      std::cout<<"curve frame bbox x ["<<min.x<<","<<max.x<<"] y ["<<min.y<<","<<max.y<<"] z ["<<min.z<<","<<max.z<<"]"<<std::endl;
+
+      if (tool_align_world) {
+        // 世界水平化参考系: 轨迹点 = p_new + x*WY + y*WZ + z_line*WX。
+        // 工具尖端在 z_line 处贴 c_base(弧面中心), 法兰 = 表面 - tool_offset*WX。
+        Eigen::Vector3f wup = world_up_in_base; wup.normalize();
+        Eigen::Vector3f wy = Eigen::Vector3f(0,1,0) - (Eigen::Vector3f(0,1,0).dot(wup))*wup; wy.normalize();
+        Eigen::Vector3f wx = wy.cross(wup);              // 世界 X+ 在 base 系 = 工具压入方向
+        Eigen::Vector3f midO_b = planeFrame_.block<3,1>(0,3);
+        Eigen::Vector3f c_base = planeFrame_.topLeftCorner<3,3>() * Eigen::Vector3f(mid.x, mid.y, mid.z) + midO_b;
+        float z_line = curve_center_dz - curve_radius;  // 轨迹 z 线高度(曲线系)
+        Eigen::Vector3f p_new = c_base - (z_line + curve_tool_offset) * wx;
+        Eigen::Matrix3f R_plane = planeFrame_.topLeftCorner<3,3>();
+        Eigen::Matrix3f R_world; R_world.col(0) = wy; R_world.col(1) = wup; R_world.col(2) = wx;
+        curveFrame_.setIdentity();
+        curveFrame_.topLeftCorner<3,3>() = R_plane.transpose() * R_world;
+        curveFrame_.block<3,1>(0,3) = R_plane.transpose() * (p_new - midO_b);
+        return;
+      }
+
+      Eigen::Vector3f trans;
+      trans(0) = mid.x;
+      // 单行轨迹放在本次识别到的窄边几何中点。旧逻辑 max.y-固定半宽只在
+      // 检出宽度恰好等于标称宽度时成立，任一侧深度缺失都会造成横向偏心。
+      trans(1) = mid.y;
+      // 打磨头伸出补偿: 平面系 z 轴 = 法向 = 指向工件内部 = 打磨头伸出方向（法兰 z 指向工件）。
+      // 要让尖端贴表面，法兰目标必须 = 表面 - curve_tool_offset×法向，故为减。
+      // 符号写反(+)会把法兰送进工件内部，切勿改错。
+      trans(2) = min.z + curve_radius - curve_center_dz - curve_tool_offset;
+
+      curveFrame_.setIdentity();
+      curveFrame_.block<3,1>(0, 3) = trans;
+    }
+
+  private:
+    PointCloud::Ptr baseCloud_;
+    PointCloud::Ptr targetCloud_;
+    PointCloud::Ptr planeCloud_;
+    PointCloud::Ptr curveCloud_;
+    Eigen::Matrix4f planeFrame_;
+    Eigen::Matrix4f curveFrame_;
+    Eigen::Matrix4f resultFrame_;
+    bool failed_ = false;  // 某一层点云为空时置位，calc() 据此返回 false
+    PCL_MAKE_ALIGNED_OPERATOR_NEW
+  };
+
+#endif // ysPCLCalcTransform_HPP

@@ -7,6 +7,7 @@
 struct DesktopConfig {
   QString resourceDir, projectRoot;
   QString backendUrl, defaultProfile, baseFrame, odomTopic, imageTopic, previewTopic, batteryTopic;
+  QString robotPlatform, rosUnderlay;
   QStringList sessionNodeNames;
   QString cameraParamsFile;
   QString ptzParamsFile;   // 云台 485 节点参数（ptz_pelco）

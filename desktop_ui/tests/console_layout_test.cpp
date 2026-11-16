@@ -57,7 +57,7 @@ private slots:
     auto *panel = window.findChild<rviz_common::RenderPanel *>(); QVERIFY(panel && panel->height() >= 140);
   }
   void odometrySourceFollowsModeAndPreservesNavigationChoice() {
-    const auto settings = config();
+    auto settings = config(); settings.robotPlatform = "jd03";
     MainWindow window(settings, true); window.show();
     QVERIFY(QTest::qWaitForWindowExposed(&window));
     auto *source = window.findChild<QComboBox *>("odometrySource");
@@ -95,6 +95,22 @@ private slots:
     process->stop(); QTRY_VERIFY_WITH_TIMEOUT(!process->running(), 3000);
     QTRY_VERIFY(source->isEnabled()); QCOMPARE(source->currentText(), QString("wheel_imu"));
   }
+  void kybotOdometryIsFixedToExistingEkf() {
+    const auto settings = config();
+    MainWindow window(settings, true); window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    auto *source = window.findChild<QComboBox *>("odometrySource");
+    auto *description = window.findChild<QLabel *>("odometrySourceHint");
+    window.findChild<QToolButton *>("runtimeAdvancedToggle")->setChecked(true);
+    window.setProfileIndex(0);
+    QVERIFY(!source->isEnabled()); QCOMPARE(source->currentText(), QString("wheel_imu"));
+    QVERIFY(description->text().contains("KYBOT"));
+    window.setProfileIndex(1);
+    QCOMPARE(source->currentText(), QString("lio"));
+    window.setProfileIndex(2);
+    QCOMPARE(source->currentText(), QString("wheel_imu"));
+    QVERIFY(window.findChild<QCheckBox *>("enablePatrolInterlock")->isVisible());
+  }
   void responsiveLayout_data() {
     QTest::addColumn<QSize>("size");
     QTest::newRow("full-hd") << QSize(1920, 1080);
@@ -103,20 +119,28 @@ private slots:
   }
   void responsiveLayout() {
     QFETCH(QSize, size);
-    MainWindow window(config(), true); window.show();
+    const auto settings = config();
+    MainWindow window(settings, true); window.show();
     QVERIFY(QTest::qWaitForWindowExposed(&window)); window.resize(size); QTest::qWait(150);
     QCOMPARE(window.size(), size);
     auto *left = window.findChild<QTabWidget *>("controlWorkspaceTabs");
     auto *right = window.findChild<QTabWidget *>("rightWorkspaceTabs");
     auto *monitor = window.findChild<ads::CDockWidget *>("consoleMonitorDock");
     auto *panel = window.findChild<rviz_common::RenderPanel *>();
-    QVERIFY(left && right && monitor && panel); QCOMPARE(left->count(), 3); QCOMPARE(right->count(), 3);
-    auto *gas = window.findChild<QWidget *>("consoleGasReadout"); QVERIFY(gas && gas->isVisible());
-    QVERIFY(window.rect().contains(QRect(gas->mapTo(&window, {}), gas->size())));
-    QCOMPARE(window.findChild<QLabel *>("consoleGasValue")->text(), QString("—"));
+    QVERIFY(left && right && monitor && panel); QCOMPARE(left->count(), 3);
+    QStringList rightTabNames;
+    for (int index = 0; index < right->count(); ++index) rightTabNames << right->tabText(index);
+    QCOMPARE(rightTabNames, QStringList({"相机", "机械臂", "抓拍识别"}));
+    auto *gas = window.findChild<QWidget *>("consoleGasReadout");
+    if (settings.robotPlatform == "kybot") QVERIFY(!gas);
+    else {
+      QVERIFY(gas && gas->isVisible());
+      QVERIFY(window.rect().contains(QRect(gas->mapTo(&window, {}), gas->size())));
+      QCOMPARE(window.findChild<QLabel *>("consoleGasValue")->text(), QString("—"));
+    }
     QCOMPARE(monitor->isClosed(), size.width() < 1180);
     if (size.width() >= 1180) {
-      right->setCurrentIndex(1); QTest::qWait(30);
+      right->setCurrentIndex(2); QTest::qWait(30);
       for (const auto &name : {"visionStartFace", "visionStartDetector"}) {
         auto *control = window.findChild<QPushButton *>(name); QVERIFY(control && control->isVisible());
         QVERIFY2(right->rect().contains(QRect(control->mapTo(right, {}), control->size())), name);
@@ -161,7 +185,8 @@ private slots:
     deviceWindow->close();
   }
   void liveGasSummaryIsAlwaysVisibleAndOpensDevices() {
-    MainWindow window(config(), false); window.show(); window.resize(1366, 768);
+    auto settings = config(); settings.robotPlatform = "jd03";
+    MainWindow window(settings, false); window.show(); window.resize(1366, 768);
     QVERIFY(QTest::qWaitForWindowExposed(&window));
     auto *client = window.findChild<DeviceClient *>(); QVERIFY(client);
     client->status("gas", {{"enabled", true}, {"connected", true}, {"interval", 2.0}});

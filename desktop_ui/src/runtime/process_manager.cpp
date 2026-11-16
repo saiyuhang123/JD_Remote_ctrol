@@ -37,7 +37,7 @@ ProcessManager::~ProcessManager() {
 bool ProcessManager::running() const { return process_.state() != QProcess::NotRunning; }
 QStringList ProcessManager::environmentArguments(const DesktopConfig &config, const QStringList &arguments) {
   // All user paths/arguments are positional parameters, never shell source text.
-  return QStringList{"-c", "set -e\nsource /opt/ros/humble/setup.bash\nsource \"$1/ros2_ws/install/setup.bash\"\nexport ROBOT_PROJECT_ROOT=\"$1\"\nexport ROBOT_DESKTOP_SESSION_NODES=\"$2\"\nMANAGED_PROCESS=\"$3\"\nshift 3\nexec python3 \"$MANAGED_PROCESS\" -- \"$@\"", "robot-desktop-session", config.projectRoot, config.sessionNodeNames.join(','), supervisorPath(config)} + arguments;
+  return QStringList{"-c", "set -e\nsource /opt/ros/humble/setup.bash\nif [[ -n \"$4\" ]]; then source \"$4/install/setup.bash\"; fi\nsource \"$1/ros2_ws/install/setup.bash\"\nexport ROBOT_PROJECT_ROOT=\"$1\"\nexport ROBOT_DESKTOP_SESSION_NODES=\"$2\"\nMANAGED_PROCESS=\"$3\"\nshift 4\nexec python3 \"$MANAGED_PROCESS\" -- \"$@\"", "robot-desktop-session", config.projectRoot, config.sessionNodeNames.join(','), supervisorPath(config), config.rosUnderlay} + arguments;
 }
 bool ProcessManager::start(const QStringList &arguments) {
   if (running() || arguments.isEmpty()) return false;
@@ -63,15 +63,24 @@ void ProcessManager::stop() {
     QTimer::singleShot(3000, this, [this, group, generation] { if (group_ == group && generation_ == generation) ::kill(-group, SIGKILL); });
   });
 }
-QStringList ProcessManager::launchArguments(const DesktopConfig &, const Profile &p, const QString &prefix,
+QStringList ProcessManager::launchArguments(const DesktopConfig &config, const Profile &p, const QString &prefix,
                                           bool sensors, bool chassis, bool control, const QString &odom,
                                           const QString &navigationYaml, bool enablePatrol) {
   auto boolean = [](bool v) { return v ? "true" : "false"; };
   const QString navigationMap =
       navigationYaml.trimmed().isEmpty() ? prefix + ".yaml" : navigationYaml.trimmed();
-  QStringList args{"ros2", "launch", "chassis_nav2", p.launchFile, "rviz:=false",
+  QString launchFile = p.launchFile;
+  if (config.robotPlatform == "kybot") {
+    if (p.backend == "fastlio")
+      launchFile = p.mapping ? "kybot_fastlio_mapping.launch.py" : "kybot_fastlio_navigation.launch.py";
+    else
+      launchFile = p.mapping ? "kybot_2d_mapping.launch.py" : "kybot_2d_navigation.launch.py";
+  }
+  const QString launchPackage = config.robotPlatform == "kybot" ? "kybot_nav2" : "chassis_nav2";
+  QStringList args{"ros2", "launch", launchPackage, launchFile, "rviz:=false",
                    QString("start_sensors:=") + boolean(sensors), QString("start_chassis:=") + boolean(chassis),
                    QString("enable_control:=") + boolean(control)};
+  if (config.robotPlatform == "kybot" && p.backend != "fastlio") args << "backend:=" + p.backend;
   // The patrol interlock changes twist_mux behavior and starts two companion
   // nodes. Only opt in explicitly; ordinary single-point/manual navigation
   // must not silently depend on a separately launched patrol service.

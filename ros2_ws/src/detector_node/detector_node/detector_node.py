@@ -1,4 +1,4 @@
-"""Standalone CPU face/person/plate detection with local event records."""
+"""Standalone CUDA face/person/plate detection with local event records."""
 import json
 import math
 import os
@@ -15,7 +15,7 @@ from rcl_interfaces.msg import SetParametersResult
 from sensor_msgs.msg import Image
 from std_msgs.msg import String
 from ament_index_python.packages import get_package_share_directory
-from .detection_pipeline import Pipeline, YoloCpu, YunetCpu, LpdYunetCpu, PlateTextCpu, ModelSchedule
+from .detection_pipeline import Pipeline, YoloGpu, YunetGpu, LpdYunetGpu, PlateTextGpu, ModelSchedule
 
 
 class DetectorNode(Node):
@@ -69,8 +69,8 @@ class DetectorNode(Node):
         self.model_errors = []
         self.state = dict(component='detector', ready=False, frames=0, events=0,
                           last_error='', input_ready=False, face=False, person=False, plate=False,
-                          face_backend='opencv_yunet', person_backend='yolo26n_openvino',
-                          plate_backend='lpd_yunet+hyperlpr3_rec', recognition_mode='host',
+                          face_backend='yunet_onnx_cuda', person_backend='yolo26n_onnx_cuda',
+                          plate_backend='lpd_yunet+hyperlpr3_onnx_cuda', recognition_mode='host_gpu',
                           plate_ocr_calls=0, plate_ocr_skipped=0,
                           model_schedule='staggered', model_frames={}, model_inference_ms={})
         self.outgoing = []
@@ -128,7 +128,7 @@ class DetectorNode(Node):
                                      face_capture_interval=self.get_parameter('face_capture_interval_sec').value)
         if need_person and self.pipeline.detector is None:
             try:
-                self.pipeline.detector = YoloCpu(share/'models/yolo26n_openvino_model/yolo26n.xml',
+                self.pipeline.detector = YoloGpu(share/'models/yolo26n.onnx',
                                                 self.get_parameter('cpu_threads').value,
                                                 self.get_parameter('conf_threshold').value)
             except Exception as error:
@@ -137,7 +137,7 @@ class DetectorNode(Node):
             self.pipeline.detector = None
         if need_face and self.pipeline.face is None:
             try:
-                self.pipeline.face = YunetCpu(share/'models/face_detection_yunet.onnx',
+                self.pipeline.face = YunetGpu(share/'models/face_detection_yunet.onnx',
                                              self.get_parameter('face_conf_threshold').value,
                                              self.get_parameter('face_input_width').value)
             except Exception as error:
@@ -146,7 +146,7 @@ class DetectorNode(Node):
             self.pipeline.face = None
         if need_plate and self.pipeline.plate_detector is None:
             try:
-                self.pipeline.plate_detector = LpdYunetCpu(share/'models/license_plate_detection_lpd_yunet_2023mar.onnx',
+                self.pipeline.plate_detector = LpdYunetGpu(share/'models/license_plate_detection_lpd_yunet_2023mar_dynamic.onnx',
                                                          self.get_parameter('plate_conf_threshold').value,
                                                          self.get_parameter('plate_input_width').value)
             except Exception as error:
@@ -155,7 +155,7 @@ class DetectorNode(Node):
             self.pipeline.plate_detector = None
         if need_plate and self.pipeline.plate is None:
             try:
-                self.pipeline.plate = PlateTextCpu(share/'models/plate_recognition_hyperlpr3.onnx',
+                self.pipeline.plate = PlateTextGpu(share/'models/plate_recognition_hyperlpr3.onnx',
                                                    self.get_parameter('cpu_threads').value)
             except Exception as error:
                 self.model_errors.append('plate text model: ' + str(error))

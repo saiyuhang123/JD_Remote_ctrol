@@ -76,6 +76,7 @@ PatrolPointInfo pointInfo(const patrol_interfaces::msg::PatrolPoint &message) {
   info.inspectionEnabled = message.inspection_enabled;
   info.ptzPreset = static_cast<int>(message.ptz_preset);
   info.recognitionPrompt = QString::fromStdString(message.recognition_prompt);
+  info.action = QString::fromStdString(message.action);
   return info;
 }
 
@@ -98,6 +99,7 @@ PatrolRouteInfo routeInfo(const patrol_interfaces::msg::PatrolRoute &message) {
     step.inspectionEnabled = stepMessage.inspection_enabled;
     step.ptzPreset = static_cast<int>(stepMessage.ptz_preset);
     step.recognitionPrompt = QString::fromStdString(stepMessage.recognition_prompt);
+    step.action = QString::fromStdString(stepMessage.action);
     info.steps.push_back(step);
   }
   return info;
@@ -319,7 +321,7 @@ struct PatrolClient::Impl {
     });
   }
 #else
-  explicit Impl(PatrolClient *owner_) { Q_UNUSED(owner_); }
+  Impl(PatrolClient *owner_, const QString &sessionId) { Q_UNUSED(owner_); Q_UNUSED(sessionId); }
 #endif
 };
 
@@ -562,7 +564,7 @@ void PatrolClient::refreshPoints(const QString &mapId) {
 void PatrolClient::upsertPoint(const QString &pointId, const QString &mapId, const QString &name,
                                double x, double y, double yaw, quint64 expectedRevision,
                                bool inspectionEnabled, int ptzPreset,
-                               const QString &recognitionPrompt) {
+                               const QString &recognitionPrompt, const QString &action) {
 #ifdef DESKTOP_HAS_PATROL_INTERFACES
   auto request = std::make_shared<patrol_interfaces::srv::UpsertPoint::Request>();
   request->point_id = pointId.toStdString(); request->map_id = mapId.toStdString();
@@ -571,6 +573,7 @@ void PatrolClient::upsertPoint(const QString &pointId, const QString &mapId, con
   request->inspection_enabled = inspectionEnabled;
   request->ptz_preset = static_cast<uint8_t>(std::clamp(ptzPreset, 0, 255));
   request->recognition_prompt = recognitionPrompt.toStdString();
+  request->action = action.toStdString();
   impl_->call<patrol_interfaces::srv::UpsertPoint>(
       "/patrol/upsert_point", QStringLiteral("保存点位"), request,
       [this, mapId](const patrol_interfaces::srv::UpsertPoint::Response &response) {
@@ -582,7 +585,7 @@ void PatrolClient::upsertPoint(const QString &pointId, const QString &mapId, con
 #else
   Q_UNUSED(pointId); Q_UNUSED(mapId); Q_UNUSED(name); Q_UNUSED(x); Q_UNUSED(y); Q_UNUSED(yaw);
   Q_UNUSED(expectedRevision); Q_UNUSED(inspectionEnabled); Q_UNUSED(ptzPreset);
-  Q_UNUSED(recognitionPrompt);
+  Q_UNUSED(recognitionPrompt); Q_UNUSED(action);
   PATROL_UNAVAILABLE(QStringLiteral("保存点位"));
 #endif
 }
@@ -746,7 +749,7 @@ void PatrolClient::deletePoint(const QString &pointId, quint64 expectedRevision)
 
 void PatrolClient::saveCurrentPoint(const QString &mapId, const QString &name,
                                     bool inspectionEnabled, int ptzPreset,
-                                    const QString &recognitionPrompt) {
+                                    const QString &recognitionPrompt, const QString &action) {
 #ifdef DESKTOP_HAS_PATROL_INTERFACES
   auto request = std::make_shared<patrol_interfaces::srv::SaveCurrentPoint::Request>();
   request->map_id = mapId.toStdString(); request->name = name.toStdString();
@@ -754,6 +757,7 @@ void PatrolClient::saveCurrentPoint(const QString &mapId, const QString &name,
   request->inspection_enabled = inspectionEnabled;
   request->ptz_preset = static_cast<uint8_t>(std::clamp(ptzPreset, 0, 255));
   request->recognition_prompt = recognitionPrompt.toStdString();
+  request->action = action.toStdString();
   impl_->call<patrol_interfaces::srv::SaveCurrentPoint>(
       "/patrol/save_current_point", QStringLiteral("保存当前位置为点位"), request,
       [this, mapId](const patrol_interfaces::srv::SaveCurrentPoint::Response &response) {
@@ -805,6 +809,7 @@ void PatrolClient::upsertRoute(const QString &routeId, const QString &mapId, con
     step.inspection_enabled = stepInfo.inspectionEnabled;
     step.ptz_preset = static_cast<uint8_t>(std::clamp(stepInfo.ptzPreset, 0, 255));
     step.recognition_prompt = stepInfo.recognitionPrompt.toStdString();
+    step.action = stepInfo.action.toStdString();
     request->steps.push_back(step);
   }
   impl_->call<patrol_interfaces::srv::UpsertRoute>(
@@ -1075,7 +1080,8 @@ void PatrolClient::cancelActiveTask() {
 void PatrolClient::inspectPoint(const QString &mapId, quint64 mapRevision,
                                 const QString &pointId, quint64 pointRevision,
                                 double x, double y, double yaw, bool inspectionEnabled,
-                                int ptzPreset, const QString &recognitionPrompt) {
+                                int ptzPreset, const QString &recognitionPrompt,
+                                const QString &action) {
 #ifdef DESKTOP_HAS_PATROL_INTERFACES
   if (hasActiveOrPendingRun()) {
     emit errorOccurred(QStringLiteral("已有任务或启动请求，请先取消并等待结束"));
@@ -1094,6 +1100,7 @@ void PatrolClient::inspectPoint(const QString &mapId, quint64 mapRevision,
   goal.inspection_enabled = inspectionEnabled;
   goal.ptz_preset = static_cast<uint16_t>(std::clamp(ptzPreset, 0, 255));
   goal.recognition_prompt = recognitionPrompt.toStdString();
+  goal.action = action.toStdString();
   {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->pointPending = true;

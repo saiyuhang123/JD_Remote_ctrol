@@ -10,6 +10,8 @@ fi
 export ROS_LOCALHOST_ONLY="${ROS_LOCALHOST_ONLY:-1}"
 set +u
 source /opt/ros/humble/setup.bash
+KYBOT_WS="${KYBOT_WS:-/home/nvidia/kybot_ws}"
+if [[ -f "$KYBOT_WS/install/setup.bash" ]]; then source "$KYBOT_WS/install/setup.bash"; fi
 if [[ -f "$PROJECT_ROOT/ros2_ws/install/setup.bash" ]]; then source "$PROJECT_ROOT/ros2_ws/install/setup.bash"; fi
 set -u
 export ROBOT_PROJECT_ROOT="$PROJECT_ROOT"

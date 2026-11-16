@@ -23,7 +23,7 @@ setup(
     zip_safe=True,
     maintainer='ubuntu',
     maintainer_email='dev@example.com',
-    description='Independent CPU YuNet / YOLO26n / LPD-YuNet and plate text records',
+    description='Independent CUDA YuNet / YOLO26n / LPD-YuNet and plate text records',
     license='Proprietary',
     entry_points={
         'console_scripts': [

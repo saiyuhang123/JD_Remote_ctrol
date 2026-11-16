@@ -22,7 +22,7 @@ struct PatrolPointInfo {
   quint64 revision = 0;
   bool inspectionEnabled = false;
   int ptzPreset = 0;
-  QString recognitionPrompt;
+  QString recognitionPrompt, action;
 };
 
 struct PatrolPointShotsInfo {
@@ -38,7 +38,7 @@ struct PatrolRouteStepInfo {
   double x = 0.0, y = 0.0, yaw = 0.0, dwellSeconds = 0.0;
   bool inspectionEnabled = false;
   int ptzPreset = 0;
-  QString recognitionPrompt;
+  QString recognitionPrompt, action;
 };
 
 struct PatrolRouteInfo {
@@ -104,7 +104,8 @@ public:
   void upsertPoint(const QString &pointId, const QString &mapId, const QString &name,
                    double x, double y, double yaw, quint64 expectedRevision,
                    bool inspectionEnabled = false, int ptzPreset = 0,
-                   const QString &recognitionPrompt = QString());
+                   const QString &recognitionPrompt = QString(),
+                   const QString &action = QString());
   void deletePoint(const QString &pointId, quint64 expectedRevision);
   bool pointShotsReady() const;
   bool pointShotsBusy() const;
@@ -119,7 +120,8 @@ public:
                        quint64 pointRevision);
   void saveCurrentPoint(const QString &mapId, const QString &name,
                         bool inspectionEnabled = false, int ptzPreset = 0,
-                        const QString &recognitionPrompt = QString());
+                        const QString &recognitionPrompt = QString(),
+                   const QString &action = QString());
   void refreshRoutes(const QString &mapId = QString());
   void upsertRoute(const QString &routeId, const QString &mapId, const QString &name,
                    const QVector<PatrolRouteStepInfo> &steps, quint64 expectedRevision,
@@ -138,7 +140,8 @@ public:
   void inspectPoint(const QString &mapId, quint64 mapRevision,
                     const QString &pointId, quint64 pointRevision,
                     double x, double y, double yaw, bool inspectionEnabled,
-                    int ptzPreset, const QString &recognitionPrompt);
+                    int ptzPreset, const QString &recognitionPrompt,
+                    const QString &action = QString());
   void cancelInspectPoint();
   void runRoute(const QString &routeId, const QString &mapId,
                 quint64 routeRevision, quint64 mapRevision, quint32 loopCount,

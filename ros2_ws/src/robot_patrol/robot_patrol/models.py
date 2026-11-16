@@ -82,6 +82,7 @@ class Point:
     ptz_preset: int = 0
     recognition_prompt: str = ""
     shots: list = field(default_factory=list)
+    action: str = ""
 
 
 @dataclass
@@ -98,6 +99,7 @@ class RouteStep:
     ptz_preset: int = 0
     recognition_prompt: str = ""
     shots: list = field(default_factory=list)
+    action: str = ""
 
 
 @dataclass
@@ -162,6 +164,7 @@ class RouteSnapshot:
                     "ptz_preset": int(getattr(step, "ptz_preset", 0)),
                     "recognition_prompt": str(getattr(step, "recognition_prompt", "") or ""),
                     "shots": [shot.as_dict() for shot in getattr(step, "shots", [])],
+                    "action": str(getattr(step, "action", "") or ""),
                 }
                 for step in self.steps
             ],
@@ -224,6 +227,24 @@ class InspectionResult:
     shot_id: str = ""
     shot_name: str = ""
     metadata: dict = field(default_factory=dict)
+
+
+def validate_point_action(action: str, inspection_enabled: bool = False) -> tuple[str, bool]:
+    value = str(action or '').strip().lower()
+    if value not in ('', 'none', 'photo', 'grasp', 'polish'):
+        raise PatrolError('INVALID_DATA', '不支持的到点动作：' + value)
+    if value == 'photo':
+        return value, True
+    if value in ('none', 'grasp', 'polish'):
+        return value, False
+    return value, bool(inspection_enabled)
+
+
+def point_action(step: Any) -> str:
+    configured = str(getattr(step, 'action', '') or '').strip().lower()
+    if configured:
+        return configured
+    return 'photo' if bool(getattr(step, 'inspection_enabled', False)) else 'none'
 
 
 def validate_inspection_settings(enabled: bool, preset: int,

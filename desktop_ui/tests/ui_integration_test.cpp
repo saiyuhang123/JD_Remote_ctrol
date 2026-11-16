@@ -158,7 +158,7 @@ private slots:
     auto velocity = node->create_subscription<geometry_msgs::msg::Twist>("/cmd_vel_teleop", 10,
       [&](geometry_msgs::msg::Twist::ConstSharedPtr message) { commands.push_back(*message); });
     auto request = node->create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>("/desktop_ui/initial_pose_request", 10);
-    auto odom = node->create_publisher<nav_msgs::msg::Odometry>("/odom", rclcpp::SensorDataQoS());
+    auto odom = node->create_publisher<nav_msgs::msg::Odometry>("/odometry/filtered", rclcpp::SensorDataQoS());
     auto status = node->create_publisher<action_msgs::msg::GoalStatusArray>(
       "/navigate_to_pose/_action/status", rclcpp::QoS(1).reliable().transient_local());
     bool feedback = false, navActive = false;
@@ -233,7 +233,7 @@ private slots:
       [&](geometry_msgs::msg::Twist::ConstSharedPtr msg) { commands.push_back(*msg); });
     auto stop = node->create_subscription<std_msgs::msg::Bool>("/emergency_stop", 10,
       [&](std_msgs::msg::Bool::ConstSharedPtr msg) { stops.push_back(msg->data); });
-    auto odom = node->create_publisher<nav_msgs::msg::Odometry>("/odom", rclcpp::SensorDataQoS());
+    auto odom = node->create_publisher<nav_msgs::msg::Odometry>("/odometry/filtered", rclcpp::SensorDataQoS());
     auto initial = node->create_publisher<geometry_msgs::msg::PoseWithCovarianceStamped>("/desktop_ui/initial_pose_request", 10);
     auto map = node->create_publisher<nav_msgs::msg::OccupancyGrid>("/map", rclcpp::QoS(1).reliable().transient_local());
     auto global = node->create_publisher<sensor_msgs::msg::PointCloud2>("/global_map", rclcpp::QoS(1).reliable().transient_local());
