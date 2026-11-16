@@ -13,6 +13,19 @@ import pytest
 
 
 SOURCE = Path(__file__).resolve().parents[1] / 'kybot_brain/tools.py'
+BRAIN_SOURCE = SOURCE.with_name('brain_node.py')
+ROUTING_NAMES = {'select_category'}
+EXPECTED_CATEGORIES = {
+    'query': {'list_waypoints', 'get_battery', 'get_nearby_point', 'get_gas',
+              'get_recent_detections', 'get_mission_status'},
+    'navigate': {'goto_waypoint', 'navigate_and_wait', 'run_route', 'return_home',
+                 'cancel_mission', 'approach', 'retreat'},
+    'observe': {'capture_photo', 'recognize_text', 'look_at', 'get_ptz_pose',
+                'get_recent_detections'},
+    'manipulate': {'grasp', 'grasp_target', 'place', 'release_object', 'arm_open',
+                   'arm_home', 'stow_arm', 'arm_ready', 'pick_and_return',
+                   'polish', 'stop_polish', 'set_gas_detector'},
+}
 OLD_NAMES = {
     'list_waypoints', 'goto_waypoint', 'run_route', 'navigate_and_wait',
     'approach', 'retreat', 'grasp', 'place', 'arm_home', 'arm_open',
@@ -118,6 +131,7 @@ def odometry(frame='map', x=0.0, y=0.0):
 def executor(module):
     instance = module.ToolExecutor.__new__(module.ToolExecutor)
     instance._mode = 'twofinger'
+    instance._category = None
     instance._status_provider = lambda: NS(state=module.PatrolStatus.IDLE, active=False, run_id='run')
     instance._execution_lock = threading.Lock()
     instance._velocity_lock = threading.Lock()
@@ -146,10 +160,58 @@ def executor(module):
     return instance
 
 
+@pytest.fixture
+def brain(module, executor):
+    """执行真实 BrainNode 方法，跳过 ROS 导入、构造器及 main 入口。"""
+    tree = ast.parse(BRAIN_SOURCE.read_text(encoding='utf-8'))
+    body = [item for item in tree.body
+            if isinstance(item, (ast.Assign, ast.ClassDef))]
+    namespace = dict(vars(module), Node=object, LLMError=RuntimeError)
+    exec(compile(ast.fix_missing_locations(ast.Module(body=body, type_ignores=[])),
+                 str(BRAIN_SOURCE), 'exec'), namespace)
+    instance = namespace['BrainNode'].__new__(namespace['BrainNode'])
+    instance._tools = executor
+    instance._category = None
+    instance._end_effector_mode = executor._mode
+    instance._lock = threading.Lock()
+    instance._interrupt = threading.Event()
+    instance._messages = [{'role': 'system', 'content': '测试提示词'}]
+    instance._history_max = 20
+    instance._build_system_prompt = lambda: '测试提示词'
+    instance.replies = []
+    instance._announce = instance.replies.append
+    instance.get_logger = lambda: NS(info=lambda *a: None)
+    return instance
+
+
+def schema_names(schemas):
+    return {schema['function']['name'] for schema in schemas}
+
+
+def tool_call(name, **arguments):
+    return {'role': 'assistant', 'content': None, 'tool_calls': [{
+        'id': 'call_' + name, 'type': 'function',
+        'function': {'name': name, 'arguments': json.dumps(arguments)}}]}
+
+
+def scripted_llm(brain, responses):
+    """记录真实 _handle 每次传给 LLM 的工具和历史，不调用外部模型。"""
+    calls = []
+    replies = iter(responses)
+
+    def chat(snapshot, schemas):
+        calls.append((snapshot, schema_names(schemas)))
+        return next(replies)
+
+    brain._llm = NS(chat=chat)
+    return calls
+
+
 def test_all_schema_names_and_parameter_shapes(module):
     schemas = module.TOOL_SCHEMAS
-    assert len(schemas) == 32
-    assert {s['function']['name'] for s in schemas} == OLD_NAMES | NEW_NAMES
+    assert len(OLD_NAMES | NEW_NAMES) == 32
+    assert len(schemas) == 33
+    assert schema_names(schemas) == OLD_NAMES | NEW_NAMES | ROUTING_NAMES
     assert json.loads(json.dumps(schemas, ensure_ascii=False)) == schemas
     for schema in schemas:
         assert schema['type'] == 'function'
@@ -163,12 +225,12 @@ def test_all_schema_names_and_parameter_shapes(module):
             assert prop['type'] in {'string', 'number', 'integer', 'boolean', 'array'}
             if prop['type'] == 'array':
                 assert prop['items']['type'] == 'string'
-        if function['name'] in NEW_NAMES:
+        if function['name'] in NEW_NAMES | ROUTING_NAMES:
             assert params['additionalProperties'] is False
 
 
 def test_safety_mapping_and_no_robot_joint_pose_velocity_coordinates(module):
-    assert set(module.TOOL_SAFETY) == OLD_NAMES | NEW_NAMES
+    assert set(module.TOOL_SAFETY) == OLD_NAMES | NEW_NAMES | ROUTING_NAMES
     assert set(module.TOOL_SAFETY.values()) <= {'read', 'motion', 'actuation', 'destructive'}
     for schema in module.TOOL_SCHEMAS:
         name = schema['function']['name']
@@ -436,6 +498,7 @@ def test_constructor_wires_requested_topics_and_services(module, monkeypatch):
             return NS()
     instance = module.ToolExecutor(Node(), 'whitelist.yaml', lambda: None,
                                    audit_file='unused/audit.jsonl')
+    assert instance._category is None
     assert {'/battery_status', '/gas_detector/data', '/gas_detector/status',
             '/odometry/filtered', '/detection_events', '/tts_say', '/cmd_vel',
             '/emergency_stop', '/yolo/target_class'} <= topics
@@ -492,3 +555,138 @@ def test_say_stays_available_while_a_mission_runs(module, executor):
     result = executor.execute('say', {'text': '任务执行中'})
     assert '已提交播报' in result
     assert executor._say_pub.messages[-1].data == '任务执行中'
+
+
+def test_category_inventory_covers_every_existing_tool_exactly_once(module):
+    always = {'select_category', 'stop_now', 'say', 'get_robot_status'}
+    assert module.ALWAYS_ON_TOOLS == ['select_category', 'stop_now', 'say', 'get_robot_status']
+    assert set(module.CATEGORY_INFO) == set(EXPECTED_CATEGORIES)
+    assert {name: info['title'] for name, info in module.CATEGORY_INFO.items()} == {
+        'query': '查询', 'navigate': '导航', 'observe': '观察', 'manipulate': '作业'}
+    assert all(info['description'] for info in module.CATEGORY_INFO.values())
+    existing = OLD_NAMES | NEW_NAMES
+    assert not set(module.TOOL_CATEGORIES) & always
+    assert set(module.TOOL_CATEGORIES) == existing - always
+    # 同时检查实际 schema，新增工具忘记分配也必须使测试失败。
+    assert schema_names(module.TOOL_SCHEMAS) == set(module.TOOL_CATEGORIES) | always
+    duplicates = {}
+    for name, categories in module.TOOL_CATEGORIES.items():
+        assert isinstance(categories, tuple) and categories
+        assert len(categories) == len(set(categories))
+        assert set(categories) <= set(EXPECTED_CATEGORIES)
+        if len(categories) > 1:
+            duplicates[name] = set(categories)
+    assert duplicates == {'get_recent_detections': {'query', 'observe'}}
+    assert {category: module.tools_in_category(category)
+            for category in EXPECTED_CATEGORIES} == EXPECTED_CATEGORIES
+
+
+def test_select_category_schema_is_required_enum_and_read_only(module):
+    schema = next(s for s in module.TOOL_SCHEMAS
+                  if s['function']['name'] == 'select_category')
+    assert schema['x-safety'] == module.TOOL_SAFETY['select_category'] == 'read'
+    params = schema['function']['parameters']
+    assert params['required'] == ['category']
+    assert set(params['properties']) == {'category'}
+    prop = params['properties']['category']
+    assert prop['enum'] == list(EXPECTED_CATEGORIES)
+    assert all(name in prop['description'] for name in EXPECTED_CATEGORIES)
+
+
+@pytest.mark.parametrize('mode', ['twofinger', 'softtouch', 'linkerhand', 'polish'])
+def test_unselected_turn_exposes_only_always_on(module, brain, mode):
+    brain._end_effector_mode = mode
+    schemas = brain._schemas_for_turn()
+    assert len(schemas) == 4
+    assert schema_names(schemas) == set(module.ALWAYS_ON_TOOLS)
+
+
+@pytest.mark.parametrize('mode', ['twofinger', 'softtouch', 'linkerhand', 'polish'])
+@pytest.mark.parametrize('category,gripper_count,polish_count', [
+    ('query', 10, 10), ('navigate', 11, 9), ('observe', 9, 9), ('manipulate', 14, 9)])
+def test_selected_turn_exposes_exact_category_and_lists_available_tools(
+        module, executor, brain, mode, category, gripper_count, polish_count):
+    executor._mode = brain._end_effector_mode = mode
+    calls = scripted_llm(brain, [tool_call('select_category', category=category),
+                                 {'role': 'assistant', 'content': '已切换'}])
+    brain._handle('切换工具类别')
+    expected = EXPECTED_CATEGORIES[category] | set(module.ALWAYS_ON_TOOLS)
+    hidden = module.GRIPPER_ONLY_TOOLS if mode == 'polish' else module.POLISH_ONLY_TOOLS
+    expected -= hidden
+    schemas = brain._schemas_for_turn()
+    assert executor._category == brain._category == category
+    assert len(schemas) == (polish_count if mode == 'polish' else gripper_count)
+    assert calls[0][1] == set(module.ALWAYS_ON_TOOLS)
+    assert calls[1][1] == schema_names(schemas) == expected
+    result = next(msg['content'] for msg in calls[1][0] if msg['role'] == 'tool')
+    assert isinstance(result, str) and '现在可用的工具名:' in result
+    assert set(result.split('现在可用的工具名: ')[1].split('、')) == expected
+    assert module.tool_schemas_for_category(category, mode) == schemas
+
+
+@pytest.mark.parametrize('category', ['unknown', '', None, 5, [], {}])
+def test_invalid_category_is_rejected_without_changing_selection(module, executor, category):
+    executor.execute('select_category', {'category': 'manipulate'})
+    result = executor.execute('select_category', {'category': category})
+    assert isinstance(result, str) and '类别选择失败' in result
+    assert all(name in result for name in EXPECTED_CATEGORIES)
+    assert executor._category == 'manipulate'
+
+
+def test_invalid_category_cannot_silently_fall_back_in_helpers(module):
+    with pytest.raises(ValueError, match='可选类别'):
+        module.tools_in_category('invalid')
+    with pytest.raises(ValueError, match='可选类别'):
+        module.tool_schemas_for_category('invalid', 'polish')
+    # 缺省末端沿用既有非打磨过滤；未选择类别则只暴露常驻工具。
+    assert module.tool_schemas_for_category('manipulate') == (
+        module.tool_schemas_for_category('manipulate', 'twofinger'))
+    assert schema_names(module.tool_schemas_for_category(None)) == set(module.ALWAYS_ON_TOOLS)
+
+
+def test_category_selection_bypasses_idle_gate_and_execution_lock(executor):
+    executor._idle_error = lambda: pytest.fail('read tool must not check idle')
+    executor._execution_lock.acquire()
+    try:
+        assert '已选择query' in executor.execute('select_category', {'category': 'query'})
+    finally:
+        executor._execution_lock.release()
+
+
+def test_switch_category_changes_next_llm_call_within_same_handle(module, brain):
+    calls = scripted_llm(brain, [tool_call('select_category', category='query'),
+                                 tool_call('select_category', category='observe'),
+                                 tool_call('get_recent_detections'),
+                                 {'role': 'assistant', 'content': '没有视觉事件'}])
+    brain._handle('查询后观察')
+    always = set(module.ALWAYS_ON_TOOLS)
+    assert [names for _, names in calls] == [always,
+        always | EXPECTED_CATEGORIES['query'], always | EXPECTED_CATEGORIES['observe'],
+        always | EXPECTED_CATEGORIES['observe']]
+    assert brain._category == 'observe'
+    assert brain.replies == ['没有视觉事件']
+
+
+def test_category_persists_across_user_instructions_and_invalid_switch(module, brain):
+    calls = scripted_llm(brain, [tool_call('select_category', category='manipulate'),
+                                 {'role': 'assistant', 'content': '已选作业'},
+                                 tool_call('select_category', category='invalid'),
+                                 {'role': 'assistant', 'content': '保持作业类别'}])
+    brain._handle('准备作业')
+    brain._handle('下一条新指令')
+    expected = (EXPECTED_CATEGORIES['manipulate'] | set(module.ALWAYS_ON_TOOLS)) - {
+        'polish', 'stop_polish'}
+    assert calls[1][1] == calls[2][1] == calls[3][1] == expected
+    assert brain._category == brain._tools._category == 'manipulate'
+    assert [m['content'] for m in brain._messages if m['role'] == 'user'] == [
+        '准备作业', '下一条新指令']
+
+
+def test_polish_manipulate_never_exposes_gripper_tools(module, brain):
+    brain._tools._mode = brain._end_effector_mode = 'polish'
+    calls = scripted_llm(brain, [tool_call('select_category', category='manipulate'),
+                                 {'role': 'assistant', 'content': '准备打磨'}])
+    brain._handle('准备打磨')
+    assert not calls[-1][1] & module.GRIPPER_ONLY_TOOLS
+    assert calls[-1][1] == set(module.ALWAYS_ON_TOOLS) | {
+        'arm_home', 'stow_arm', 'polish', 'stop_polish', 'set_gas_detector'}

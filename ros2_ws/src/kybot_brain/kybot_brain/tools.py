@@ -52,6 +52,58 @@ TERMINAL_STATES = {
 class WaitInterrupted(Exception):
     """等待任务完成期间收到新的用户指令, 中断等待, 交回对话循环."""
 
+
+ALWAYS_ON_TOOLS = ['select_category', 'stop_now', 'say', 'get_robot_status']
+CATEGORY_INFO = {
+    'query': {'title': '查询', 'description': '查询点位、电量、气体、视觉记录及任务状态。'},
+    'navigate': {'title': '导航', 'description': '前往点位、执行路线、返回、取消任务及底盘逼近后退。'},
+    'observe': {'title': '观察', 'description': '拍照、识别文字、控制或查询云台及回顾视觉记录。'},
+    'manipulate': {'title': '作业', 'description': '抓放物体、调整机械臂、打磨及开关气体检测。'},
+}
+TOOL_CATEGORIES: dict[str, tuple[str, ...]] = {
+    'list_waypoints': ('query',),
+    'get_battery': ('query',),
+    'get_nearby_point': ('query',),
+    'get_gas': ('query',),
+    # 视觉事件既用于状态查询，也用于观察回顾；这是唯一允许跨类别的工具。
+    'get_recent_detections': ('query', 'observe'),
+    'get_mission_status': ('query',),
+    'goto_waypoint': ('navigate',),
+    'navigate_and_wait': ('navigate',),
+    'run_route': ('navigate',),
+    'return_home': ('navigate',),
+    'cancel_mission': ('navigate',),
+    'approach': ('navigate',),
+    'retreat': ('navigate',),
+    'capture_photo': ('observe',),
+    'recognize_text': ('observe',),
+    'look_at': ('observe',),
+    'get_ptz_pose': ('observe',),
+    'grasp': ('manipulate',),
+    'grasp_target': ('manipulate',),
+    'place': ('manipulate',),
+    'release_object': ('manipulate',),
+    'arm_open': ('manipulate',),
+    'arm_home': ('manipulate',),
+    'stow_arm': ('manipulate',),
+    'arm_ready': ('manipulate',),
+    'pick_and_return': ('manipulate',),
+    'polish': ('manipulate',),
+    'stop_polish': ('manipulate',),
+    'set_gas_detector': ('manipulate',),
+}
+
+
+def tools_in_category(category):
+    """返回类别工具名；非法类别显式报错，None 表示尚未选择。"""
+    if category is None:
+        return set()
+    if not isinstance(category, str) or category not in CATEGORY_INFO:
+        raise ValueError('非法工具类别，可选类别: %s' % '、'.join(CATEGORY_INFO))
+    return {name for name, categories in TOOL_CATEGORIES.items()
+            if category in categories}
+
+
 # OpenAI function calling 工具描述
 TOOL_SCHEMAS = [
     {
@@ -239,6 +291,8 @@ TOOL_SAFETY = {
     'pick_and_return': 'actuation', 'say': 'read',
     'set_gas_detector': 'actuation',
 }
+# 只新增路由工具的只读权限，既有工具分级和执行门禁保持原样。
+TOOL_SAFETY['select_category'] = 'read'
 
 
 def _intent_schema(name, description, properties=None, required=None):
@@ -249,6 +303,12 @@ def _intent_schema(name, description, properties=None, required=None):
 
 
 TOOL_SCHEMAS.extend([
+    _intent_schema('select_category',
+                   '选择下一步工具类别；类别跨用户回合保持，需要其他类别时再次调用。返回当前可用工具名。',
+                   {'category': {'type': 'string', 'enum': list(CATEGORY_INFO),
+                                 'description': '；'.join(
+                                     '%s（%s）：%s' % (name, info['title'], info['description'])
+                                     for name, info in CATEGORY_INFO.items())}}, ['category']),
     _intent_schema('get_robot_status',
                    '动作前查询任务、是否空闲、末端、最近收臂确认和气体状态；未知不代表安全，不能代替停稳检查。'),
     _intent_schema('get_battery', '询问电量或充电状态时使用；无数据不能推测电量。'),
@@ -315,6 +375,14 @@ def tool_schemas_for_mode(mode):
             if schema['function']['name'] not in hidden]
 
 
+def tool_schemas_for_category(category, mode=None):
+    """先做末端互斥过滤，再保留常驻及所选类别；None 沿用非打磨模式。"""
+    schemas = tool_schemas_for_mode(mode)
+    available = set(ALWAYS_ON_TOOLS) | tools_in_category(category)
+    return [schema for schema in schemas
+            if schema['function']['name'] in available]
+
+
 class ToolExecutor:
     """工具分发执行 + 审计日志. 在 brain_node 的工作线程里运行."""
 
@@ -336,6 +404,7 @@ class ToolExecutor:
         self._arm_timeout = arm_timeout_sec      # 机械臂 Trigger 调用上限
         self._polish_timeout = polish_timeout_sec
         self._mode = end_effector_mode
+        self._category = None
         self._interrupt_check = interrupt_check or (lambda: False)
         self._set_waiting = set_waiting or (lambda active: None)
         # approach 逼近用: 传感数据提供方 + 底盘指令发布器
@@ -470,6 +539,15 @@ class ToolExecutor:
         if status.state not in FREE_STATES or status.active:
             return '拒绝执行: 任务执行中，请先停止或等待完成'
         return ''
+
+    def _tool_select_category(self, category):
+        if not isinstance(category, str) or category not in CATEGORY_INFO:
+            return '类别选择失败: 非法类别；可选类别: %s' % '、'.join(CATEGORY_INFO)
+        self._category = category
+        names = [schema['function']['name']
+                 for schema in tool_schemas_for_category(category, self._mode)]
+        return '已选择%s（%s）；现在可用的工具名: %s' % (
+            category, CATEGORY_INFO[category]['title'], '、'.join(names))
 
     # ---------- 查询缓存（ROS 回调不阻塞） ----------
 

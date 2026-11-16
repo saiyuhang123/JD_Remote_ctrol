@@ -28,7 +28,7 @@ from geometry_msgs.msg import Twist
 from patrol_interfaces.msg import PatrolStatus
 from .llm_client import LLMClient, LLMError
 from .tools import (STATE_NAMES, ToolExecutor, WaitInterrupted,
-                    tool_schemas_for_mode)
+                    tool_schemas_for_category)
 from .waypoints import load_waypoints
 
 MAX_LLM_ROUNDS = 8  # 与 agent_bridge.cpp 一致
@@ -45,6 +45,13 @@ SYSTEM_PROMPT_TMPL = """你是巡检机器人 KYBOT 的调度助手, 通过调�
 
 当前点位白名单(名称 — 该点 yaml 预配置的动作):
 {waypoint_lines}
+
+两级工具路由：每次接到新指令，先判断属于 query（查询）、navigate（导航）、
+observe（观察）还是 manipulate（作业）；尚未选择、需要切换或不确定时，先调用
+select_category。选定类别会跨用户回合保持，只能使用当前类别暴露的工具；
+需要其他类别的工具时，再调用 select_category 切换，并根据返回的可用工具名继续。
+stop_now / say / get_robot_status 在任何类别下都能用；紧急停车立即调用 stop_now。
+不要为了省事跳过路由直接硬套工具。
 
 工作方式: 分步同步执行。
 1. 把用户的复合指令拆成有序步骤, 一步一步调用工具。每个工具都返回真实执行结果,
@@ -97,6 +104,7 @@ class BrainNode(Node):
         self._interrupt = threading.Event()  # 新指令到达时置位, 中断等待
         self._last_odom = None       # (Odometry, 接收时刻 monotonic)
         self._last_scan = None       # (LaserScan, 接收时刻 monotonic)
+        self._category = None       # 跨用户回合保持，由 select_category 显式切换
 
         # /cmd_vel 发布器: approach 工具慢速逼近用 (与 executor 同一入口)
         cmd_vel_pub = self.create_publisher(Twist, '/cmd_vel', 10)
@@ -118,7 +126,6 @@ class BrainNode(Node):
             approach_stop_distance=self._approach_stop_distance,
             approach_max_distance=self._approach_max_distance,
             audit_file=self._audit_file)
-        self._tool_schemas = tool_schemas_for_mode(self._end_effector_mode)
 
         # ROS 接线
         self._reply_pub = self.create_publisher(String, '/brain_reply', 10)
@@ -305,6 +312,10 @@ class BrainNode(Node):
 
     # ---------- LLM 循环 (工作线程) ----------
 
+    def _schemas_for_turn(self):
+        """每次 LLM 调用重新取工具，类别切换在同一用户回合内立即生效。"""
+        return tool_schemas_for_category(self._category, self._end_effector_mode)
+
     def _worker_loop(self):
         while True:
             text = self._queue.get()
@@ -327,7 +338,7 @@ class BrainNode(Node):
             with self._lock:
                 snapshot = self._ordered_snapshot_locked()
             try:
-                message = self._llm.chat(snapshot, self._tool_schemas)
+                message = self._llm.chat(snapshot, self._schemas_for_turn())
             except LLMError as exc:
                 self._announce('大模型调用失败: %s' % exc)
                 return
@@ -350,6 +361,8 @@ class BrainNode(Node):
                     args = {}
                 try:
                     result = self._tools.execute(name, args)
+                    if name == 'select_category':
+                        self._category = self._tools._category
                 except WaitInterrupted:
                     # 等待被新指令打断: 补齐未应答的 tool_call 保持历史合法,
                     # 然后结束本回合, 新指令由 worker 循环取出处理
