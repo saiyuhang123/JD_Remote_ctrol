@@ -59,6 +59,7 @@ public:
   void armCommand(const QString &command);
   void polishCommand(const QString &command);
   void setArmTarget(const QString &target);
+  void publishVoicePtt(const QString &command);
 signals:
   void snapshot(const RobotSnapshot &value);
   void image(const QImage &value);
@@ -71,6 +72,7 @@ signals:
   void message(const QString &text);
   void navigationEvent(const QString &text);
   void armStatus(const QString &text);
+  void voiceStatus(const QString &text);
 private:
   struct Impl;
   std::unique_ptr<Impl> impl_;

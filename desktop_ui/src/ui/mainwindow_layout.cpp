@@ -2,6 +2,7 @@
 #include "ui/console_theme.h"
 #include "ui/camera_panel.h"
 #include "ui/arm_panel.h"
+#include "ui/voice_panel.h"
 #include "devices/device_client.h"
 #include "devices/device_panel.h"
 #include "devices/gas_readout.h"
@@ -129,6 +130,7 @@ void MainWindow::setupUi() {
     if (!yes) cancelPatrolRun(QStringLiteral("关闭操作许可"));
     controller_->setControlEnabled(yes);
     if (armPanel_) armPanel_->setControlEnabled(yes);
+    if (voicePanel_) voicePanel_->setControlEnabled(yes);
     updateControls();
   });
   cancelButton_ = button("取消导航", headerRow, "cancelNavigation");
@@ -364,6 +366,9 @@ void MainWindow::setupUi() {
   connect(visionPanel_, &VisionPanel::cameraRequested, cameraPanel_, &CameraPanel::ensureCamera);
   connect(visionPanel_, &VisionPanel::message, this, &MainWindow::log);
   rightTabs_->addTab(scrollPane(capturePage), "抓拍识别");
+  // 语音页追加在末尾：保持在已有页索引不变，避免影响按索引恢复/截图流程。
+  voicePanel_ = new VoicePanel(ros_, offline_);
+  rightTabs_->addTab(scrollPane(voicePanel_), "语音");
   monitorDock_ = addDock("相机与业务", "consoleMonitorDock", monitor, ads::RightDockWidgetArea);
   connect(rightTabs_, &QTabWidget::currentChanged, this, [this](int index) { if (index != 0 && cameraPanel_) cameraPanel_->stopInteraction(); });
   connect(monitorDock_, &ads::CDockWidget::visibilityChanged, this, [this](bool visible) { if (!visible && cameraPanel_) cameraPanel_->stopInteraction(); });
@@ -456,7 +461,7 @@ void MainWindow::restoreConsoleLayout() {
            qBound(available.top(), y(), qMax(available.top(), available.bottom() - height() + 1)));
       if (!docks_->restoreState(settings.value("docks").toByteArray(), layoutVersion)) docks_->restoreState(defaultDockState_, layoutVersion);
       controlTabs_->setCurrentIndex(qBound(0, settings.value("leftTab", 0).toInt(), 2));
-      rightTabs_->setCurrentIndex(qBound(0, settings.value("rightTab", 0).toInt(), 2));
+      rightTabs_->setCurrentIndex(qBound(0, settings.value("rightTab", 0).toInt(), rightTabs_->count() - 1));
     }
   }
   compactLayout_ = width() < compactWidth;

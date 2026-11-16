@@ -4,7 +4,7 @@
 #include <QElapsedTimer>
 #include <QMainWindow>
 #include <QVector>
-class CameraPanel; class ArmPanel; class LocalController; class ProcessManager; class MapSaver; class RvizHost; class MapEditorDialog; class PatrolClient; class PatrolPage;
+class CameraPanel; class ArmPanel; class VoicePanel; class LocalController; class ProcessManager; class MapSaver; class RvizHost; class MapEditorDialog; class PatrolClient; class PatrolPage;
 class VisionPanel;
 class DesktopRemoteBridge;
 class DeviceClient; class DevicePanel;
@@ -76,6 +76,7 @@ private:
   QDoubleSpinBox *goalX_ = nullptr, *goalY_ = nullptr, *goalYaw_ = nullptr, *speed_ = nullptr, *turn_ = nullptr;
   CameraPanel *cameraPanel_ = nullptr;
   ArmPanel *armPanel_ = nullptr;
+  VoicePanel *voicePanel_ = nullptr;
   VisionPanel *visionPanel_ = nullptr;
   DesktopRemoteBridge *remoteBridge_ = nullptr;
   DeviceClient *deviceClient_ = nullptr;

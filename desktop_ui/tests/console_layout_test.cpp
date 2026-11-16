@@ -130,7 +130,7 @@ private slots:
     QVERIFY(left && right && monitor && panel); QCOMPARE(left->count(), 3);
     QStringList rightTabNames;
     for (int index = 0; index < right->count(); ++index) rightTabNames << right->tabText(index);
-    QCOMPARE(rightTabNames, QStringList({"相机", "机械臂", "抓拍识别"}));
+    QCOMPARE(rightTabNames, QStringList({"相机", "机械臂", "抓拍识别", "语音"}));
     auto *gas = window.findChild<QWidget *>("consoleGasReadout");
     if (settings.robotPlatform == "kybot") QVERIFY(!gas);
     else {

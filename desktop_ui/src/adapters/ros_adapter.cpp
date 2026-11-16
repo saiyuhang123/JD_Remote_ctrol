@@ -88,7 +88,7 @@ struct RosAdapter::Impl {
   rclcpp::Publisher<geometry_msgs::msg::PoseStamped>::SharedPtr goalPreview;
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr velocity;
   rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr emergency;
-  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr capture, speech, armTarget;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr capture, speech, armTarget, voicePtt;
   using Navigate = nav2_msgs::action::NavigateToPose;
   using GoalHandle = rclcpp_action::ClientGoalHandle<Navigate>;
   rclcpp_action::Client<Navigate>::SharedPtr navigation;
@@ -123,6 +123,7 @@ struct RosAdapter::Impl {
     capture = node->create_publisher<std_msgs::msg::String>("/capture_request", 10);
     speech = node->create_publisher<std_msgs::msg::String>("/tts_say", 10);
     armTarget = node->create_publisher<std_msgs::msg::String>("/yolo/target_class", 10);
+    voicePtt = node->create_publisher<std_msgs::msg::String>("/voice/ptt", 10);
     navigation = rclcpp_action::create_client<Navigate>(node, "/navigate_to_pose");
     // Keep clients alive so DDS discovery completes before an operator clicks.
     clients["/map_save"] = node->create_client<std_srvs::srv::Trigger>("/map_save");
@@ -206,6 +207,10 @@ struct RosAdapter::Impl {
     subscriptions.push_back(node->create_subscription<std_msgs::msg::String>(
       "/kybot_grasp/status", 10, [this](std_msgs::msg::String::ConstSharedPtr m) {
         emit owner->armStatus(QString::fromStdString(m->data));
+      }));
+    subscriptions.push_back(node->create_subscription<std_msgs::msg::String>(
+      "/voice/status", 10, [this](std_msgs::msg::String::ConstSharedPtr m) {
+        emit owner->voiceStatus(QString::fromStdString(m->data));
       }));
 #ifdef DESKTOP_HAS_YUNLE_MSGS
     subscriptions.push_back(node->create_subscription<yunle_msgs::msg::Battery>(
@@ -649,6 +654,10 @@ void RosAdapter::polishCommand(const QString &command) {
 void RosAdapter::setArmTarget(const QString &target) {
   if (target.trimmed().isEmpty()) { emit message("抓取目标类别不能为空"); return; }
   impl_->armTarget->publish(std_msgs::msg::String().set__data(target.trimmed().toStdString()));
+}
+void RosAdapter::publishVoicePtt(const QString &command) {
+  if (command != "start" && command != "stop") { emit message("不支持的语音输入命令：" + command); return; }
+  impl_->voicePtt->publish(std_msgs::msg::String().set__data(command.toStdString()));
 }
 void RosAdapter::saveState(const QString &backend, const QString &prefix) {
   if (backend == "fastlio") {

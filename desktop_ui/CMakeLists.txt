@@ -52,7 +52,7 @@ target_link_libraries(desktop_reports PUBLIC Qt5::Widgets PRIVATE Qt5::Concurren
 
 add_library(desktop_app STATIC
   src/ui/mainwindow.cpp src/ui/mainwindow_layout.cpp src/ui/console_theme.cpp
-  src/ui/mainwindow.ui src/ui/camera_panel.cpp src/ui/arm_panel.cpp
+  src/ui/mainwindow.ui src/ui/camera_panel.cpp src/ui/arm_panel.cpp src/ui/voice_panel.cpp
   src/ui/widgets/dashboard.cpp src/rviz/rviz_host.cpp
   src/adapters/ros_adapter.cpp src/adapters/local_controller.cpp
   src/adapters/desktop_remote_bridge.cpp

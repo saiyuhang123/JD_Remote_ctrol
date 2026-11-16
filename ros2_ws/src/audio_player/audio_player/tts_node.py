@@ -14,8 +14,11 @@ import json
 import os
 import queue
 import subprocess
+import struct
+import tempfile
 import threading
 import time
+import wave
 from pathlib import Path
 from collections import OrderedDict
 
@@ -36,10 +39,100 @@ class PlaybackStopped(Exception):
     pass
 
 
+def _deepseek_key(api_key='', api_key_file=''):
+    if api_key.strip():
+        return api_key.strip()
+    if api_key_file.strip():
+        try:
+            key = Path(api_key_file).expanduser().read_text(encoding='utf-8').strip()
+        except (OSError, UnicodeError) as error:
+            raise ValueError('无法读取 DeepSeek API Key 文件') from error
+        if key:
+            return key
+    return os.environ.get('DEEPSEEK_API_KEY', '').strip()
+
+
+def _validate_deepseek_wav(path):
+    """Accept a complete WAV, tolerating streaming placeholder lengths.
+
+    DeepSeek streams the audio and emits RIFF/data sizes of 0xFFFFFFFF because the
+    final length is unknown when the header is written. Trusting those numbers
+    rejects a perfectly good 1.8 s clip, so the payload is measured from the file.
+    """
+    path = Path(path)
+    size = path.stat().st_size
+    with path.open('rb') as audio:
+        header = audio.read(12)
+    if len(header) != 12 or header[:4] != b'RIFF' or header[8:] != b'WAVE':
+        raise ValueError('DeepSeek WAV 响应不完整')
+    declared = struct.unpack('<I', header[4:8])[0]
+    if declared not in (0, 0xFFFFFFFF) and declared + 8 != size:
+        raise ValueError('DeepSeek WAV 响应不完整或 RIFF 长度无效')
+
+    with path.open('rb') as audio:
+        position = 12
+        while position + 8 <= size:
+            audio.seek(position)
+            chunk_id = audio.read(4)
+            chunk_size = struct.unpack('<I', audio.read(4))[0]
+            if chunk_id == b'data':
+                available = size - (position + 8)
+                if chunk_size not in (0, 0xFFFFFFFF):
+                    if chunk_size > available:
+                        raise ValueError('DeepSeek WAV 音频数据截断')
+                    available = chunk_size
+                if not available:
+                    raise ValueError('DeepSeek WAV 响应没有音频')
+                return
+            position += 8 + chunk_size + (chunk_size & 1)
+    raise ValueError('DeepSeek WAV 响应没有 data 段')
+
+
+def _download_deepseek_wav(text, voice_id, api_key, path, session=None):
+    """Consume the entire response before validation/caching/playback."""
+    if not text.strip() or len(text) > 10000:
+        raise ValueError('DeepSeek TTS 文本需为 1 至 10000 字符')
+    if voice_id not in ('stella', 'tide'):
+        raise ValueError('DeepSeek voice_id 仅支持 stella / tide')
+    payload = json.dumps({'text': text, 'voice_id': voice_id, 'format': 'wav',
+                          'filter_markdown': True}, ensure_ascii=False).encode('utf-8')
+    if len(payload) > 64 * 1024:
+        raise ValueError('DeepSeek TTS 请求体超过 64 KiB')
+    if not api_key:
+        raise ValueError('缺少 DeepSeek API Key')
+    import requests
+    client = requests if session is None else session
+    with client.post(
+        'https://api.deepseek.com/v1/tools/tts',
+        headers={'Authorization': 'Bearer ' + api_key, 'Content-Type': 'application/json',
+                 'Accept': 'audio/wav'},
+        data=payload, stream=True, timeout=(10, 90), allow_redirects=False,
+    ) as response:
+        if response.status_code != 200:
+            raise ValueError('DeepSeek TTS 请求失败（HTTP %s）' % response.status_code)
+        if response.headers.get('Content-Type', '').split(';')[0].strip().lower() != 'audio/wav':
+            raise ValueError('DeepSeek TTS 未返回 audio/wav')
+        received = 0
+        with open(path, 'wb') as audio:
+            # requests raises on broken chunk framing / incomplete Content-Length.
+            for chunk in response.iter_content(chunk_size=65536):
+                if chunk:
+                    audio.write(chunk)
+                    received += len(chunk)
+        length = response.headers.get('Content-Length')
+        if length is not None and received != int(length):
+            raise ValueError('DeepSeek TTS 响应中途断开，已丢弃')
+    _validate_deepseek_wav(path)
+
+
 class TtsNode(Node):
     def __init__(self):
         super().__init__('tts_node')
         self.declare_parameter('voice', VOICE)
+        self.declare_parameter('tts_backend', 'edge')
+        self.declare_parameter('deepseek_voice_id', 'stella')
+        self.declare_parameter('deepseek_api_key', '')
+        self.declare_parameter('deepseek_api_key_file', '')
         self.declare_parameter('alert_on_person', True)      # 发现人员自动播报
         self.declare_parameter('alert_text', '发现人员，请注意')
         self.declare_parameter(
@@ -47,6 +140,13 @@ class TtsNode(Node):
             str(PROJECT_ROOT / 'data' / 'tts_cache'))
 
         self._voice = self.get_parameter('voice').value
+        self._tts_backend = self.get_parameter('tts_backend').value
+        self._deepseek_voice_id = self.get_parameter('deepseek_voice_id').value
+        self._deepseek_api_key = self.get_parameter('deepseek_api_key').value
+        self._deepseek_api_key_file = self.get_parameter('deepseek_api_key_file').value
+        if self._tts_backend not in ('edge', 'deepseek'):
+            self.get_logger().warn('未知 tts_backend，使用 edge')
+            self._tts_backend = 'edge'
         self._alert_on_person = bool(self.get_parameter('alert_on_person').value)
         self._alert_text = self.get_parameter('alert_text').value
         self._cache_dir = Path(self.get_parameter('cache_dir').value)
@@ -251,8 +351,36 @@ class TtsNode(Node):
         self._on_say(String(data=self._alert_text))
 
     # ---------------- 合成与播放 ----------------
+    def _synth_deepseek(self, text):
+        key = hashlib.sha256(('deepseek|wav|markdown|%s|%s' %
+                              (self._deepseek_voice_id, text)).encode('utf-8')).hexdigest()
+        wav = self._cache_dir / ('deepseek_' + key + '.wav')
+        if wav.exists():
+            try:
+                _validate_deepseek_wav(wav)
+                return str(wav)
+            except (OSError, ValueError):
+                wav.unlink(missing_ok=True)
+        api_key = _deepseek_key(self._deepseek_api_key, self._deepseek_api_key_file)
+        with tempfile.NamedTemporaryFile(prefix='deepseek_', suffix='.part',
+                                         dir=str(self._cache_dir), delete=False) as audio:
+            temporary = Path(audio.name)
+        try:
+            _download_deepseek_wav(text, self._deepseek_voice_id, api_key, temporary)
+            temporary.replace(wav)
+            return str(wav)
+        finally:
+            temporary.unlink(missing_ok=True)
+
     def _synth(self, text):
         """返回音频文件路径；edge-tts 优先，失败回退 espeak-ng。"""
+        if getattr(self, '_tts_backend', 'edge') == 'deepseek':
+            try:
+                return self._synth_deepseek(text)
+            except Exception as error:
+                # Do not expose Authorization headers or server response bodies.
+                detail = str(error) if type(error) is ValueError else type(error).__name__
+                self.get_logger().warn('DeepSeek TTS 失败（%s），回退 edge-tts' % detail)
         key = hashlib.md5(f'{self._voice}|{text}'.encode('utf-8')).hexdigest()
         mp3 = self._cache_dir / f'{key}.mp3'
         if mp3.exists() and mp3.stat().st_size > 0:
