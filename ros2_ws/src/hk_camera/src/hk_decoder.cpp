@@ -2,24 +2,73 @@
 #include <QUrl>
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
+#include <string>
 
 namespace hk_camera
 {
 
 namespace
 {
+// 海康主码流默认是 H.265，1080p25 用 FFmpeg 软解要吃掉一整个 CPU 核
+// （实测 45ms/帧 ≈ 112% 单核）。Jetson 的 NVDEC 能把它降到 17.8ms/帧（44%），
+// 所以优先走 GStreamer 硬件解码，取不到帧再退回原来的 FFmpeg 软解。
+// 设 HK_CAMERA_HW_DECODE=0 可强制走软解（排查用）。
 class OpenCVSource : public VideoSource
 {
 public:
     bool open(const std::string& url, const DecoderOptions& options) override
     {
+        if (hardwareAllowed() && openHardware(url, "h265")) return true;
+        if (hardwareAllowed() && openHardware(url, "h264")) return true;
         return capture_.open(url, cv::CAP_FFMPEG,
             {cv::CAP_PROP_OPEN_TIMEOUT_MSEC, options.open_timeout_ms,
              cv::CAP_PROP_READ_TIMEOUT_MSEC, options.read_timeout_ms});
     }
-    bool read(cv::Mat& frame) override { return capture_.read(frame); }
+
+    bool read(cv::Mat& frame) override
+    {
+        // 硬件路径在 open 阶段已经消费了第一帧用来确认真的出图，先还回去。
+        if (has_pending_)
+        {
+            frame = std::move(pending_);
+            has_pending_ = false;
+            return true;
+        }
+        return capture_.read(frame);
+    }
+
 private:
+    static bool hardwareAllowed()
+    {
+        const char* value = std::getenv("HK_CAMERA_HW_DECODE");
+        return value == nullptr || std::string(value) != "0";
+    }
+
+    bool openHardware(const std::string& url, const char* codec)
+    {
+        // OpenCV 的 GStreamer 后端 open() 成功不代表能出帧（编码猜错时静默失败），
+        // 所以这里读一帧做验证，失败就释放并尝试下一种编码。
+        const std::string pipeline =
+            "rtspsrc location=" + url + " protocols=tcp latency=100 ! rtp" + codec +
+            "depay ! " + codec + "parse ! nvv4l2decoder ! nvvidconv ! "
+            "video/x-raw,format=BGRx ! videoconvert ! video/x-raw,format=BGR ! "
+            "appsink max-buffers=2 drop=true sync=false";
+        if (!capture_.open(pipeline, cv::CAP_GSTREAMER)) return false;
+        cv::Mat probe;
+        if (!capture_.read(probe) || probe.empty())
+        {
+            capture_.release();
+            return false;
+        }
+        pending_ = probe;
+        has_pending_ = true;
+        return true;
+    }
+
     cv::VideoCapture capture_;
+    cv::Mat pending_;
+    bool has_pending_ = false;
 };
 }
 
