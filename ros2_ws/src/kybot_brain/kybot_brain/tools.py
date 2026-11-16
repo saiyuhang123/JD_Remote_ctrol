@@ -10,16 +10,19 @@ import os
 import threading
 import time
 import uuid
+from collections import deque
 
 from geometry_msgs.msg import Twist
-from hk_camera.srv import CapturePicture
+from hk_camera.srv import CapturePicture, GetPTZPose, SetPTZPose
+from nav_msgs.msg import Odometry
 from patrol_interfaces.action import InspectPoint
 from patrol_interfaces.msg import PatrolStatus
 from patrol_interfaces.srv import ControlRun, ListMaps, ListPoints
 from rclpy.action import ActionClient
 from ocr_interfaces.srv import RecognizeText
-from std_msgs.msg import String
-from std_srvs.srv import Trigger
+from std_msgs.msg import Bool, String
+from std_srvs.srv import SetBool, Trigger
+from rclpy.qos import qos_profile_sensor_data
 
 from .waypoints import find_waypoint, load_waypoints
 
@@ -216,9 +219,87 @@ TOOL_SCHEMAS = [
     },
 ]
 
+# 只读元数据，不接受 LLM 参数覆盖；执行器始终使用此映射判定权限。
+TOOL_SAFETY = {
+    'list_waypoints': 'read', 'goto_waypoint': 'motion',
+    'run_route': 'motion', 'navigate_and_wait': 'motion',
+    'approach': 'motion', 'retreat': 'motion',
+    'grasp': 'actuation', 'place': 'actuation', 'arm_home': 'actuation',
+    'arm_open': 'actuation', 'arm_ready': 'actuation', 'polish': 'actuation',
+    'cancel_mission': 'motion', 'get_mission_status': 'read',
+    'capture_photo': 'read',
+    'get_robot_status': 'read', 'get_battery': 'read',
+    'get_nearby_point': 'read', 'get_gas': 'read',
+    'get_recent_detections': 'read', 'recognize_text': 'read',
+    'get_ptz_pose': 'read', 'look_at': 'read',
+    'return_home': 'motion', 'stop_now': 'motion',
+    'grasp_target': 'actuation', 'release_object': 'actuation',
+    'stow_arm': 'actuation', 'stop_polish': 'actuation',
+    # 播报不动车：标为 read，任务执行中也能用，且不抢执行锁。
+    'pick_and_return': 'actuation', 'say': 'read',
+    'set_gas_detector': 'actuation',
+}
+
+
+def _intent_schema(name, description, properties=None, required=None):
+    return {'type': 'function', 'function': {
+        'name': name, 'description': description,
+        'parameters': {'type': 'object', 'properties': properties or {},
+                       'required': required or [], 'additionalProperties': False}}}
+
+
+TOOL_SCHEMAS.extend([
+    _intent_schema('get_robot_status',
+                   '动作前查询任务、是否空闲、末端、最近收臂确认和气体状态；未知不代表安全，不能代替停稳检查。'),
+    _intent_schema('get_battery', '询问电量或充电状态时使用；无数据不能推测电量。'),
+    _intent_schema('get_nearby_point',
+                   '询问当前靠近哪个白名单点位时使用，只返回点名和估算距离；定位或坐标系不明时不能猜。'),
+    _intent_schema('get_gas', '询问最近气体读数时使用；读数有接收时间，旧读数不能当作当前安全证明。'),
+    _intent_schema('get_recent_detections',
+                   '回顾最近视觉事件摘要时使用，不用于实时目标定位或执行动作。',
+                   {'limit': {'type': 'integer', 'default': 5, 'minimum': 1,
+                              'maximum': 20, 'description': '条数，默认5，最多20'}}),
+    _intent_schema('recognize_text', '需要读当前相机文字时使用；无画面或识别失败时不能编造文字。'),
+    _intent_schema('get_ptz_pose', '需要查询相机云台角度时使用；仅查询云台，不是机械臂姿态接口。'),
+    _intent_schema('look_at',
+                   '需要转动相机观察时使用，仅控制云台；水平±170度、垂直-30至90度，越界钳制并说明。不能控制机械臂。可选到位确认后拍照。',
+                   {'pan': {'type': 'number', 'description': '云台水平角（度），限幅±170'},
+                    'tilt': {'type': 'number', 'description': '云台垂直角（度），限幅-30至90'},
+                    'capture': {'type': 'boolean', 'default': False,
+                                'description': '是否在云台回读确认到位后拍照'}}, ['pan', 'tilt']),
+    _intent_schema('return_home',
+                   '用户要求回出发点时使用，纯导航并等待真实结果；白名单必须精确存在“出发点”，不存在不能猜替代点。'),
+    _intent_schema('stop_now',
+                   '用户明确要求立即停车或停止时最高优先级调用，任务运行中也可用：置零底盘、触发既有急停/guard并取消任务。急停须人工按既有流程复位，不能用于闲聊。'),
+    _intent_schema('grasp_target',
+                   '用户要求抓当前视野目标时使用；先查询状态、确认空闲停稳及收臂，不能在任务执行中抓取。指定类别时先设置并确认目标类别后再抓。',
+                   {'target_class': {'type': 'string', 'description': '可选目标类别，如apple；不可传坐标'}}),
+    _intent_schema('release_object',
+                   '用户要求原地松开或放气时使用，等待真实服务结果；必须先查状态且车已停稳，任务执行中不能用。'),
+    _intent_schema('stow_arm',
+                   '移动前或需要收臂时使用，收回Home2并等待success确认；空闲停稳才能执行，无应答不能当作已收回。'),
+    _intent_schema('stop_polish',
+                   '空闲态下取消独立打磨时使用，仅表示取消请求回执；巡检任务执行中必须用stop_now，不能把受理当成已安全退刀。'),
+    _intent_schema('pick_and_return',
+                   '用户明确要求抓取后回出发点时使用：抓取、收臂确认、纯导航返回，逐步确认，任一步失败中止。必须空闲停稳，白名单须有“出发点”。',
+                   {'target_class': {'type': 'string', 'description': '可选目标类别，先设置再抓取'}}),
+    _intent_schema('say',
+                   '空闲时按用户要求直接播报文本，最多200字，超长截断并说明；仅确认已提交播报，不保证扬声器已播放。',
+                   {'text': {'type': 'string', 'description': '播报内容，最多200字'}}, ['text']),
+    _intent_schema('set_gas_detector',
+                   '用户明确要求开关气体检测时使用；仅空闲时执行，服务受理不等于已有新读数，随后用get_gas或get_robot_status查询。',
+                   {'enabled': {'type': 'boolean', 'description': 'true开启，false关闭'}}, ['enabled']),
+])
+for _schema in TOOL_SCHEMAS:
+    _level = TOOL_SAFETY[_schema['function']['name']]
+    _schema['x-safety'] = _level
+    if _level in ('actuation', 'destructive'):
+        _schema['function']['description'] += '任务执行中不能使用，须先停止或等待完成。'
+
 GRIPPER_ONLY_TOOLS = {'approach', 'retreat', 'grasp', 'place',
-                      'arm_open', 'arm_ready'}
-POLISH_ONLY_TOOLS = {'polish'}
+                      'arm_open', 'arm_ready', 'grasp_target',
+                      'release_object', 'pick_and_return'}
+POLISH_ONLY_TOOLS = {'polish', 'stop_polish'}
 MODE_ROUTE_ACTIONS = {
     'twofinger': {'', 'photo', 'grasp', 'place', 'home2', 'ready'},
     'softtouch': {'', 'photo', 'grasp', 'place', 'home2', 'ready'},
@@ -290,6 +371,48 @@ class ToolExecutor:
         # 抓取硬门: 必须有一次成功的 approach 才允许 grasp; 新导航后复位
         self._approach_ok = False
         self._last_approach_dist = 0.0  # 上次逼近前进的距离, grasp 后原路退回用
+        self._execution_lock = threading.Lock()
+        self._velocity_lock = threading.Lock()
+        self._stop_requested = threading.Event()
+        self._telemetry_lock = threading.Lock()
+        self._battery = self._gas = self._gas_status = self._filtered_odom = None
+        self._detections = deque(maxlen=20)
+        self._arm_stowed = None  # 仅保存本工具层收到的真实回执，不能推测启动姿态
+        self._arm_confirmed_at = None
+        self._stationary_since = None
+        self._stop_pub = node.create_publisher(Twist, '/cmd_vel', 10)
+        self._estop_pub = node.create_publisher(Bool, '/emergency_stop', 10)
+        self._say_pub = node.create_publisher(String, '/tts_say', 10)
+        self._target_pub = node.create_publisher(String, '/yolo/target_class', 10)
+        self._gas_cli = node.create_client(SetBool, '/gas_detector/set_enabled')
+        self._ptz_get_cli = node.create_client(GetPTZPose, '/ptz/get_pose')
+        self._ptz_set_cli = node.create_client(SetPTZPose, '/ptz/set_pose')
+        self._subscriptions = [
+            node.create_subscription(String, '/gas_detector/data',
+                                     self._on_gas, 10),
+            node.create_subscription(String, '/gas_detector/status',
+                                     self._on_gas_status, 10),
+            node.create_subscription(String, '/detection_events',
+                                     self._on_detection, 20),
+            node.create_subscription(Odometry, '/odometry/filtered',
+                                     self._on_filtered_odom, qos_profile_sensor_data),
+            node.create_subscription(Bool, '/emergency_stop',
+                                     self._on_estop, 10),
+        ]
+        # yunle_msgs 是车上实际电池消息；缺少可选接口时不影响原有工具启动。
+        try:
+            from yunle_msgs.msg import Battery
+            self._subscriptions.append(node.create_subscription(
+                Battery, '/battery_status', self._on_battery, qos_profile_sensor_data))
+        except ImportError:
+            self._logger.warn('yunle_msgs 不可用，电池查询将报告无数据')
+        self._tf_buffer = None
+        try:
+            from tf2_ros import Buffer, TransformListener
+            self._tf_buffer = Buffer()
+            self._tf_listener = TransformListener(self._tf_buffer, node)
+        except ImportError:
+            self._logger.warn('tf2_ros 不可用，跨坐标系最近点查询将拒绝估算')
 
     # ---------- 分发 ----------
 
@@ -298,8 +421,18 @@ class ToolExecutor:
         args = args or {}
         self._logger.info('执行工具 %s, 参数 %s'
                           % (name, json.dumps(args, ensure_ascii=False)))
+        locked = False
         try:
-            if name in GRIPPER_ONLY_TOOLS and self._mode == 'polish':
+            level = TOOL_SAFETY.get(name)
+            idle_error = (self._idle_error() if name != 'stop_now'
+                          and level in ('actuation', 'destructive') else '')
+            if level is None:
+                result = '未知工具: %s' % name
+            elif name == 'stop_now':
+                result = self._tool_stop_now(**args)
+            elif idle_error:
+                result = idle_error
+            elif name in GRIPPER_ONLY_TOOLS and self._mode == 'polish':
                 result = '拒绝执行: 当前安装打磨头，不能执行夹爪/灵巧手动作'
             elif name in POLISH_ONLY_TOOLS and self._mode != 'polish':
                 result = '拒绝执行: 当前安装%s，不能执行打磨动作' % self._mode
@@ -308,16 +441,446 @@ class ToolExecutor:
                 if handler is None:
                     result = '未知工具: %s' % name
                 else:
-                    result = handler(**args)
+                    # 读工具不抢占作业；停车不取此锁，保证能抢占长任务。
+                    if level != 'read' and name != 'cancel_mission':
+                        locked = self._execution_lock.acquire(blocking=False)
+                        if not locked:
+                            result = '拒绝执行: 任务执行中，请先停止或等待完成'
+                    if level == 'read' or name == 'cancel_mission' or locked:
+                        result = handler(**args)
         except WaitInterrupted:
             raise  # 中断等待要传到对话循环, 不能吞
         except TypeError as exc:  # LLM 给了错误参数名
             result = '工具参数错误: %s' % exc
         except Exception as exc:  # noqa: BLE001 - 工具失败不能拖垮对话
             result = '工具执行异常: %s' % exc
+        finally:
+            if locked:
+                self._execution_lock.release()
+        if not isinstance(result, str):
+            result = '工具失败: 未返回可读的执行结果，不能确认成功'
         self._logger.info('工具 %s 结果: %s' % (name, result))
         self._audit(name, args, result)
         return result
+
+    def _idle_error(self):
+        status = self._status_provider()
+        if status is None:
+            return '拒绝执行: 任务状态未知，不能确认空闲，请先查询状态'
+        if status.state not in FREE_STATES or status.active:
+            return '拒绝执行: 任务执行中，请先停止或等待完成'
+        return ''
+
+    # ---------- 查询缓存（ROS 回调不阻塞） ----------
+
+    def _cache_json(self, message, attribute):
+        try:
+            value = json.loads(message.data)
+            if not isinstance(value, dict):
+                return
+        except (TypeError, ValueError):
+            return
+        with self._telemetry_lock:
+            setattr(self, attribute, (value, time.monotonic()))
+
+    def _on_gas(self, message):
+        self._cache_json(message, '_gas')
+
+    def _on_gas_status(self, message):
+        self._cache_json(message, '_gas_status')
+
+    def _on_detection(self, message):
+        try:
+            value = json.loads(message.data)
+            if not isinstance(value, dict):
+                return
+        except (TypeError, ValueError):
+            return
+        # 仅保留摘要字段，不把视觉事件内可能存在的坐标交给模型。
+        fields = ('event_type', 'event', 'label', 'class_name', 'confidence', 'score')
+        summary = '，'.join('%s: %s' % (key, str(value[key])[:120])
+                           for key in fields if key in value)
+        with self._telemetry_lock:
+            self._detections.append((summary or '未提供类别的视觉事件', time.monotonic()))
+
+    def _on_battery(self, message):
+        with self._telemetry_lock:
+            self._battery = (message, time.monotonic())
+
+    def _on_filtered_odom(self, message):
+        now = time.monotonic()
+        twist = message.twist.twist
+        values = (twist.linear.x, twist.linear.y, twist.linear.z,
+                  twist.angular.x, twist.angular.y, twist.angular.z)
+        stopped = (all(math.isfinite(v) for v in values)
+                   and math.sqrt(sum(v*v for v in values[:3])) <= 0.03
+                   and math.sqrt(sum(v*v for v in values[3:])) <= 0.05)
+        with self._telemetry_lock:
+            previous = self._filtered_odom
+            if not stopped:
+                self._stationary_since = None
+            elif (self._stationary_since is None or previous is None
+                  or now - previous[1] > ODOM_TIMEOUT_SEC):
+                self._stationary_since = now
+            self._filtered_odom = (message, now)
+
+    def _on_estop(self, message):
+        if message.data:
+            self._stop_requested.set()
+        else:
+            # 只接受既有人工急停复位链路，不提供 LLM 复位工具。
+            self._stop_requested.clear()
+
+    def _tool_get_robot_status(self):
+        status = self._status_provider()
+        idle = (status is not None and status.state in FREE_STATES
+                and not status.active and not self._execution_lock.locked())
+        state = STATE_NAMES.get(status.state, '未知') if status is not None else '未知'
+        arm = '未知（尚无收臂确认）'
+        if self._arm_stowed is True:
+            arm = '最近一次收臂已确认（%.1f秒前；当前姿态仍需现场核验）' % (
+                time.monotonic() - self._arm_confirmed_at)
+        elif self._arm_stowed is False:
+            arm = '未确认收回'
+        with self._telemetry_lock:
+            gas_status = self._gas_status
+            odom, since = self._filtered_odom, self._stationary_since
+        now = time.monotonic()
+        stopped = (odom is not None and now - odom[1] <= ODOM_TIMEOUT_SEC
+                   and since is not None and now - since >= 0.5)
+        gas = '气体检测开关/连接状态未知'
+        if gas_status:
+            value, stamp = gas_status
+            gas = '气体检测%s，连接%s（%.1f秒前）' % (
+                '开启' if value.get('enabled') else '关闭',
+                '正常' if value.get('connected') else '未连接', time.monotonic() - stamp)
+        return '任务状态: %s；是否空闲: %s；末端: %s；机械臂: %s；底盘停稳: %s；急停: %s；%s；%s' % (
+            state, ('是' if idle else '未知' if status is None else '否'),
+            self._mode, arm, '已确认' if stopped else '未确认',
+            '保持' if self._stop_requested.is_set() else '未保持', gas, self._tool_get_gas())
+
+    def _tool_get_battery(self):
+        with self._telemetry_lock:
+            cached = self._battery
+        if cached is None:
+            return '尚未收到 /battery_status 电池数据，电量和充电状态未知'
+        message, stamp = cached
+        capacity = float(message.capacity)
+        if not math.isfinite(capacity) or not 0 <= capacity <= 100:
+            return '电池数据无效，不能确认电量'
+        # chassis_driver/include/Msg.h: 0未充电，1正在充电。
+        charging = {0: '未充电', 1: '正在充电'}.get(message.charge_status, '未知')
+        return '电量: %.1f%%；充电状态: %s（状态码%s）；接收于%.1f秒前' % (
+            capacity, charging, message.charge_status, time.monotonic() - stamp)
+
+    def _tool_get_gas(self):
+        with self._telemetry_lock:
+            cached = self._gas
+        if cached is None:
+            return '尚未收到气体读数，不能据此判断环境安全'
+        value, stamp = cached
+        return '最近气体读数: 估算值%s %s，原始值%s，状态%s；接收于%.1f秒前；缩放%s' % (
+            value.get('value_scaled', '未知'), value.get('unit', '未知'),
+            value.get('raw_value', '未知'), value.get('state', '未知'),
+            time.monotonic() - stamp,
+            '已验证' if value.get('decimal_scaling_verified') else '未验证')
+
+    def _tool_get_recent_detections(self, limit=5):
+        limit = max(1, min(20, int(limit)))
+        with self._telemetry_lock:
+            events = list(self._detections)[-limit:]
+        if not events:
+            return '尚未收到视觉事件'
+        return '最近%d条视觉事件（从旧到新）:\n%s' % (len(events), '\n'.join(
+            '%s（%.1f秒前）' % (summary, time.monotonic() - stamp)
+            for summary, stamp in events))
+
+    def _tool_get_nearby_point(self):
+        with self._telemetry_lock:
+            cached = self._filtered_odom
+        if cached is None or time.monotonic() - cached[1] > ODOM_TIMEOUT_SEC:
+            return '最近点查询失败: /odometry/filtered 无新鲜定位数据'
+        message = cached[0]
+        position = message.pose.pose.position
+        x, y = position.x, position.y
+        frame = message.header.frame_id.lstrip('/')
+        if not frame:
+            return '最近点查询失败: 定位坐标系未知'
+        if frame != 'map':
+            if self._tf_buffer is None:
+                return '最近点查询失败: 无法把定位变换到点位map坐标系'
+            try:
+                from rclpy.time import Time
+                transform = self._tf_buffer.lookup_transform(
+                    'map', frame, Time.from_msg(message.header.stamp)).transform
+                q, p = transform.rotation, transform.translation
+                # 完整四元数旋转后再平移，不能直接比较odom与map坐标。
+                z = position.z
+                x, y = ((1 - 2 * (q.y*q.y + q.z*q.z))*x
+                        + 2*(q.x*q.y - q.z*q.w)*y + 2*(q.x*q.z + q.y*q.w)*z + p.x,
+                        2*(q.x*q.y + q.z*q.w)*x
+                        + (1 - 2*(q.x*q.x + q.z*q.z))*y + 2*(q.y*q.z - q.x*q.w)*z + p.y)
+            except Exception:
+                return '最近点查询失败: 缺少该定位时刻到map的有效变换'
+        candidates = []
+        for point in self._load():
+            try:
+                distance = math.hypot(x - float(point.pose['x']), y - float(point.pose['y']))
+                if math.isfinite(distance):
+                    candidates.append((distance, point.name))
+            except (KeyError, TypeError, ValueError):
+                continue
+        if not candidates:
+            return '最近点查询失败: 白名单无有效点位'
+        distance, name = min(candidates)
+        return '最近的白名单点位是“%s”，估算平面直线距离%.2f米（不是可通行路径距离）' % (name, distance)
+
+    # ---------- 有真实回执的意图工具 ----------
+
+    def _tool_recognize_text(self):
+        request = RecognizeText.Request()
+        request.conf_threshold = 0.0
+        response = self._call(self._ocr_cli, request, '/ocr/recognize', timeout=40.0)
+        if response is None:
+            return '文字识别失败: 服务不可用或超时'
+        if not response.success:
+            return '文字识别失败: %s' % response.message
+        texts = [d.text for d in response.detections if d.text]
+        return '识别文字: ' + '；'.join(texts) if texts else '当前画面未识别到文字'
+
+    @staticmethod
+    def _signed_angle(angle):
+        value = float(angle)
+        if not math.isfinite(value):
+            raise ValueError('云台反馈角度无效')
+        return (value + 180.0) % 360.0 - 180.0
+
+    def _tool_get_ptz_pose(self):
+        response = self._call(self._ptz_get_cli, GetPTZPose.Request(), '/ptz/get_pose')
+        if response is None or not response.success:
+            return '云台查询失败: %s' % (response.message if response else '服务不可用或超时')
+        return '云台水平角%.1f度，垂直角%.1f度' % (
+            self._signed_angle(response.pan), self._signed_angle(response.tilt))
+
+    def _tool_look_at(self, pan, tilt, capture=False):
+        pan, tilt = float(pan), float(tilt)
+        if not math.isfinite(pan) or not math.isfinite(tilt):
+            return '云台转动失败: 角度必须是有限数字'
+        if not isinstance(capture, bool):
+            return '参数错误: capture 必须是布尔值'
+        bounded_pan, bounded_tilt = max(-170.0, min(170.0, pan)), max(-30.0, min(90.0, tilt))
+        note = ('角度越界，已钳制为水平%.1f度、垂直%.1f度；' % (bounded_pan, bounded_tilt)
+                if (bounded_pan, bounded_tilt) != (pan, tilt) else '')
+        current = self._call(self._ptz_get_cli, GetPTZPose.Request(), '/ptz/get_pose')
+        if current is None or not current.success:
+            return note + '云台转动失败: 无法读取当前云台，不能保留变倍或确认到位'
+        request = SetPTZPose.Request()
+        # hk_camera 的服务类型使用SDK 0..360度；LLM只使用受限的有符号云台角。
+        request.pan, request.tilt = bounded_pan % 360.0, bounded_tilt % 360.0
+        request.zoom = current.zoom
+        response = self._call(self._ptz_set_cli, request, '/ptz/set_pose')
+        if response is None or not response.success:
+            return note + '云台转动失败: %s' % (response.message if response else '服务不可用或超时')
+        deadline = time.monotonic() + self._timeout
+        while time.monotonic() < deadline:
+            self._check_interrupt()
+            pose = self._call(self._ptz_get_cli, GetPTZPose.Request(), '/ptz/get_pose')
+            if pose is not None and pose.success and (
+                    abs(self._signed_angle(pose.pan) - bounded_pan) <= 1.0
+                    and abs(self._signed_angle(pose.tilt) - bounded_tilt) <= 1.0):
+                result = note + '云台已回读确认到位: 水平%.1f度，垂直%.1f度' % (bounded_pan, bounded_tilt)
+                if capture:
+                    result += '；' + self._tool_capture_photo()
+                return result
+            time.sleep(0.1)
+        return note + '云台转动失败: 指令已受理但未确认到位，未拍照'
+
+    def _preflight(self, require_stowed=False):
+        error = self._idle_error()
+        if error:
+            return error
+        if self._stop_requested.is_set():
+            return '前置检查失败: 急停未复位，请按既有人工流程确认安全并复位'
+        with self._telemetry_lock:
+            odom, since = self._filtered_odom, self._stationary_since
+        now = time.monotonic()
+        if odom is None or now - odom[1] > ODOM_TIMEOUT_SEC or since is None or now - since < 0.5:
+            return '前置检查失败: 未通过新鲜里程计确认底盘连续停稳，请停车后再试'
+        if require_stowed and (self._arm_stowed is not True
+                               or self._arm_confirmed_at is None
+                               or now - self._arm_confirmed_at > 30.0):
+            return '前置检查失败: 机械臂尚无近期收臂确认，请先调用stow_arm并检查结果'
+        return ''
+
+    def _arm_result(self, client, service, action, home=False):
+        self._arm_stowed = False
+        self._arm_confirmed_at = None
+        response = self._call(client, Trigger.Request(), service,
+                              timeout=self._arm_timeout, interruptible=True)
+        if response is None or response.success is not True:
+            return False, '%s失败: %s' % (action, response.message if response else '服务不可用或超时，动作未确认')
+        if home:
+            self._arm_stowed = True
+            self._arm_confirmed_at = time.monotonic()
+        return True, '%s成功: %s' % (action, response.message)
+
+    def _grasp_target_result(self, target_class=None):
+        error = self._preflight(require_stowed=True)
+        if error:
+            return False, error
+        if target_class is not None:
+            if not isinstance(target_class, str) or not target_class.strip():
+                return False, '抓取失败: target_class 必须是非空目标类别'
+            if not self._target_pub.get_subscription_count():
+                return False, '抓取失败: 目标类别订阅端不可用，未设置类别，未抓取'
+            self._target_pub.publish(String(data=target_class.strip()))
+            from rclpy.duration import Duration
+            if not self._target_pub.wait_for_all_acked(Duration(seconds=1.0)):
+                return False, '抓取失败: 目标类别消息未获DDS确认，未抓取'
+        return self._arm_result(self._grasp_cli, '/yolo_grasp/grasp_hold', '抓取')
+
+    def _tool_grasp_target(self, target_class=None):
+        return self._grasp_target_result(target_class)[1]
+
+    def _tool_release_object(self):
+        error = self._preflight(require_stowed=True)
+        if error:
+            return error
+        return self._arm_result(self._arm_open_cli, '/yolo_grasp/open', '松开/放气')[1]
+
+    def _tool_stow_arm(self):
+        error = self._preflight()
+        if error:
+            return error
+        return self._arm_result(self._arm_home_cli, '/yolo_grasp/home2', '收臂', home=True)[1]
+
+    def _tool_stop_polish(self):
+        response = self._call(self._polish_cancel_cli, Trigger.Request(), '/elite_polish/cancel')
+        if response is None or response.success is not True:
+            return '取消打磨失败: %s' % (response.message if response else '服务不可用或超时')
+        return '安全取消打磨请求已受理；仍需查询任务状态确认退刀/收臂完成: ' + response.message
+
+    def _home_waypoint(self):
+        return next((wp for wp in self._load() if wp.name == '出发点'), None)
+
+    def _return_home_result(self, waypoint):
+        error = self._preflight(require_stowed=True)
+        if error:
+            return False, error
+        result = self._start_point(waypoint, wait=True, pure_nav=True)
+        if isinstance(result, str):
+            return False, '返回出发点失败: ' + result
+        if result.success is not True:
+            return False, '返回出发点失败: %s' % result.message
+        return True, '已确认返回出发点: %s' % result.message
+
+    def _tool_return_home(self):
+        waypoint = self._home_waypoint()
+        if waypoint is None:
+            return '返回失败: 点位白名单中不存在“出发点”，不能猜测其它点位'
+        return self._return_home_result(waypoint)[1]
+
+    def _tool_pick_and_return(self, target_class=None):
+        waypoint = self._home_waypoint()
+        if waypoint is None:
+            return '组合动作中止于前置检查: 白名单中不存在“出发点”，未抓取'
+        step = '抓取'
+        try:
+            ok, message = self._grasp_target_result(target_class)
+            if not ok:
+                return '组合动作中止于抓取: ' + message
+            step = '收臂确认'
+            error = self._preflight()
+            if error:
+                return '组合动作中止于收臂确认: ' + error
+            ok, message = self._arm_result(self._arm_home_cli, '/yolo_grasp/home2', '收臂', home=True)
+            if not ok:
+                return '组合动作中止于收臂确认: ' + message
+            step = '返回出发点'
+            ok, message = self._return_home_result(waypoint)
+            return ('组合动作已完成: 抓取、收臂及返回均已确认；' if ok
+                    else '组合动作中止于返回出发点: ') + message
+        except WaitInterrupted:
+            raise
+        except Exception as exc:
+            return '组合动作中止于%s: %s' % (step, exc)
+
+    def _tool_say(self, text):
+        if not isinstance(text, str) or not text.strip():
+            return '播报失败: text 必须是非空文本'
+        truncated = len(text) > 200
+        self._say_pub.publish(String(data=text[:200]))
+        return ('已提交播报，超出200字的部分已截断（尚无播放完成回执）' if truncated
+                else '已提交播报（尚无播放完成回执）')
+
+    def _tool_set_gas_detector(self, enabled):
+        if not isinstance(enabled, bool):
+            return '参数错误: enabled 必须是布尔值'
+        request = SetBool.Request()
+        request.data = enabled
+        response = self._call(self._gas_cli, request, '/gas_detector/set_enabled')
+        if response is None or response.success is not True:
+            return '气体检测开关失败: %s' % (response.message if response else '服务不可用或超时')
+        return '气体检测%s请求已受理，实际连接/停止状态请查询get_robot_status: %s' % (
+            '开启' if enabled else '关闭', response.message)
+
+    def _tool_stop_now(self):
+        # 不取作业锁、不检查空闲、不检查用户中断；先停车，再等待取消回执。
+        self._stop_requested.set()
+        self._approach_ok = False
+        self._arm_stowed = None
+        details = []
+        for publisher, message, label in (
+                (self._stop_pub, Twist(), '底盘零速'),
+                (self._estop_pub, Bool(data=True), '急停/guard联锁')):
+            try:
+                # 与慢速逼近的速度发布互斥，保证最后一条是零速。
+                with self._velocity_lock:
+                    publisher.publish(message)
+                details.append(label + '已发布')
+            except Exception as exc:
+                details.append(label + '发布失败: ' + str(exc))
+        request = ControlRun.Request()
+        try:
+            status = self._status_provider()
+            request.run_id = status.run_id if status is not None else ''
+        except Exception:
+            request.run_id = ''
+        request.command = ControlRun.Request.CANCEL
+        request.owner_session_id = self._owner_session_id
+        request.command_id = 'voice_stop_' + uuid.uuid4().hex
+        pending = []
+        calls = [(self._cancel_cli, request, '任务取消', 'accepted')]
+        if self._mode == 'polish':
+            calls.append((self._polish_cancel_cli, Trigger.Request(), '打磨安全取消', 'success'))
+        for client, req, label, field in calls:
+            try:
+                if client.service_is_ready():
+                    pending.append((client, client.call_async(req), label, field))
+                else:
+                    details.append(label + '失败: 服务不可用')
+            except Exception as exc:
+                details.append(label + '失败: ' + str(exc))
+        deadline = time.monotonic() + min(self._timeout, 2.0)
+        while pending and time.monotonic() < deadline:
+            remaining = []
+            for client, future, label, field in pending:
+                if not future.done():
+                    remaining.append((client, future, label, field))
+                    continue
+                try:
+                    response = future.result()
+                    details.append(label + ('请求已受理' if response is not None
+                        and getattr(response, field, False) is True else '未确认受理'))
+                except Exception as exc:
+                    details.append(label + '失败: ' + str(exc))
+            pending = remaining
+            if pending:
+                time.sleep(0.02)
+        for client, future, label, _field in pending:
+            client.remove_pending_request(future)
+            details.append(label + '超时，结果未确认')
+        return '；'.join(details) + '；实际停稳及机械臂停止仍须核验，急停按既有人工流程复位'
 
     # ---------- 工具实现 ----------
 
@@ -394,6 +957,9 @@ class ToolExecutor:
                                   1.0 - 2.0 * (qy * qy + qz * qz))
         action = '' if pure_nav else waypoint.action
         goal.action = action
+        if action not in ('', 'photo'):
+            self._arm_stowed = None
+            self._arm_confirmed_at = None
         goal.inspection_enabled = bool(waypoint.capture and not pure_nav
                                        and action in ('', 'photo'))
         goal.ptz_preset = waypoint.ptz_preset
@@ -414,10 +980,10 @@ class ToolExecutor:
             return '任务等待超时，请用 get_mission_status 查询'
         return result_future.result().result
 
-    @staticmethod
-    def _wait_future(future, timeout):
+    def _wait_future(self, future, timeout):
         deadline = time.monotonic() + timeout
         while not future.done() and time.monotonic() < deadline:
+            self._check_interrupt()
             time.sleep(0.05)
         return future.done()
 
@@ -557,6 +1123,8 @@ class ToolExecutor:
 
     def _tool_polish(self):
         """命令3完整流程，支持语音新指令触发安全取消。"""
+        self._arm_stowed = None
+        self._arm_confirmed_at = None
         res = self._call_interruptible(
             self._polish_cli, Trigger.Request(), '/elite_polish/run',
             timeout=self._polish_timeout,
@@ -650,9 +1218,10 @@ class ToolExecutor:
         return best
 
     def _publish_vel(self, vx):
-        twist = Twist()
-        twist.linear.x = vx
-        self._cmd_vel_pub.publish(twist)
+        with self._velocity_lock:
+            twist = Twist()
+            twist.linear.x = 0.0 if self._stop_requested.is_set() else vx
+            self._cmd_vel_pub.publish(twist)
 
     def _retreat(self, distance):
         """开环慢速直线后退 (复刻 driveDistance 后退分支: 无雷达早停,
@@ -706,16 +1275,21 @@ class ToolExecutor:
 
     def _call_arm(self, client, srv_name, action):
         """机械臂 Trigger 调用, 阻塞等真实结果 (elite 侧最长约 120s)."""
+        self._arm_stowed = None
+        self._arm_confirmed_at = None
         res = self._call(client, Trigger.Request(), srv_name,
-                         timeout=self._arm_timeout)
+                         timeout=self._arm_timeout, interruptible=True)
         if res is None:
             return ('%s失败: %s 无应答(机械臂侧 yolo_grasp.py 在运行吗?)'
                     % (action, srv_name))
+        if res.success and srv_name in ('/yolo_grasp/home2', '/elite_polish/home'):
+            self._arm_stowed = True
+            self._arm_confirmed_at = time.monotonic()
         return ('%s成功: %s' % (action, res.message) if res.success
                 else '%s失败: %s' % (action, res.message))
 
     def _check_interrupt(self):
-        if self._interrupt_check():
+        if self._interrupt_check() or self._stop_requested.is_set():
             raise WaitInterrupted()
 
     # ---------- 内部工具 ----------
@@ -746,7 +1320,7 @@ class ToolExecutor:
             result.append(waypoint)
         return result
 
-    def _call(self, client, req, srv_name, timeout=None):
+    def _call(self, client, req, srv_name, timeout=None, interruptible=False):
         """同步调用服务(在工作线程里, 主线程 rclpy.spin 不受影响).
         Humble 的 Client.call 不支持 timeout_sec, 用 call_async + Event 实现."""
         if not client.wait_for_service(timeout_sec=2.0):
@@ -755,10 +1329,18 @@ class ToolExecutor:
         done = threading.Event()
         future = client.call_async(req)
         future.add_done_callback(lambda _f: done.set())
-        if not done.wait(timeout or self._timeout):
+        deadline = time.monotonic() + (timeout or self._timeout)
+        try:
+            while not done.wait(0.05):
+                if self._interrupt_check() or (interruptible and self._stop_requested.is_set()):
+                    raise WaitInterrupted()
+                if time.monotonic() >= deadline:
+                    client.remove_pending_request(future)
+                    self._logger.warn('服务 %s 调用超时' % srv_name)
+                    return None
+        except WaitInterrupted:
             client.remove_pending_request(future)
-            self._logger.warn('服务 %s 调用超时' % srv_name)
-            return None
+            raise
         try:
             return future.result()
         except Exception as exc:  # noqa: BLE001
@@ -774,7 +1356,7 @@ class ToolExecutor:
         future = client.call_async(req)
         deadline = time.monotonic() + timeout
         while not future.done():
-            if self._interrupt_check():
+            if self._interrupt_check() or self._stop_requested.is_set():
                 if (cancel_client is not None
                         and cancel_client.wait_for_service(timeout_sec=1.0)):
                     cancel_client.call_async(Trigger.Request())
@@ -805,3 +1387,4 @@ class ToolExecutor:
                     f.write(line + '\n')
             except OSError as exc:
                 self._logger.warn('审计日志写入失败: %s' % exc)
+
