@@ -4,11 +4,11 @@
 控制通道：12 个 ROS 2 服务（串口→ROS 桥接节点 inspire_gripper）。
 读写命令统一走 rclpy 持久化 client（首次使用时创建，之后复用），
 避免每次命令启动 ros2 CLI 子进程；读反馈（开口度/状态码）用于
-动作到位确认与空夹检测。反馈通道不可用时自动降级为盲发。
+动作到位确认与空夹检测。反馈通道不可用时返回失败。
 
 重试策略：开/合命令无应答（回执丢失）或未确认到位时自动重发，
 最多 COMMAND_RETRIES 次。重发幂等（重复开/合无副作用），
-真到位与否以开口度反馈为准，回执丢失不视为失败。
+成功必须同时有命令回执和有效开口度反馈。
 """
 
 import threading
@@ -39,6 +39,7 @@ class TwoFingerGripper(GripperBase):
         close_speed: 闭合速度 (1-1000)
         close_force: 闭合力度 (50-1000)
         tip_length:  法兰面到指尖中点的工具偏移（米）
+        feedback_max_age: 单次反馈读取允许的最大延迟（秒）
     """
 
     def __init__(self, robot_node,
@@ -46,13 +47,18 @@ class TwoFingerGripper(GripperBase):
                  open_speed: int = 400,
                  close_speed: int = 500,
                  close_force: int = 600,
-                 tip_length: float = 0.12):
+                 tip_length: float = 0.12,
+                 feedback_max_age: float = 1.0):
         self._node = robot_node
         self._id = gripper_id
         self._open_speed = open_speed
         self._close_speed = close_speed
         self._close_force = close_force
         self._tip_length = tip_length
+        self._feedback_max_age = feedback_max_age
+        self._last_aperture_at = 0.0
+        self._close_confirmed = False
+        self.last_error = ''
         # 夹爪 service 请求串行锁（RLock：open 内部轮询开口度时同线程可重入）
         self._cmd_lock = threading.RLock()
         # 直接 rclpy 客户端（读写均用，首次使用时惰性创建）
@@ -155,11 +161,14 @@ class TwoFingerGripper(GripperBase):
                 fut = client.call_async(req)
             except Exception:
                 return None
-            t0 = time.time()
+            t0 = time.monotonic()
             while not fut.done():
-                if time.time() - t0 > timeout:
+                if time.monotonic() - t0 > timeout:
+                    fut.cancel()
                     return None
                 time.sleep(0.02)
+            if time.monotonic() - t0 > timeout:
+                return None
             try:
                 return fut.result()
             except Exception:
@@ -174,24 +183,37 @@ class TwoFingerGripper(GripperBase):
         if res is None:
             return False
         try:
-            ack = bool(getattr(res, ack_field))
+            ack = getattr(res, ack_field) is True
         except AttributeError:
-            ack = True
+            ack = False
         return ack
 
     # ---------------- 读反馈 ----------------
 
     def get_aperture(self, timeout=1.5):
         """读当前开口度（0~1000）。失败返回 None。"""
+        self._last_aperture_at = 0.0
         if not self._ensure_clients():
             return None
         req = self._Getcopen.Request()
         req.gripper_id = self._id
         req.status = 'get_copen'
-        res = self._rc_call(self._getcopen_cli, req, timeout)
+        started = time.monotonic()
+        res = self._rc_call(self._getcopen_cli, req, min(timeout, self._feedback_max_age))
         if res is None:
+            self.last_error = '开口度反馈无响应或超时'
             return None
-        return float(res.copen)
+        try:
+            aperture = float(res.copen)
+        except (AttributeError, TypeError, ValueError):
+            aperture = float('nan')
+        # 串口桥读取失败也可能返回默认 0；无有效性字段时不能把它当作到位。
+        if (not np.isfinite(aperture) or not 0.0 < aperture <= 1000.0
+                or time.monotonic() - started > self._feedback_max_age):
+            self.last_error = '开口度反馈无效、默认零值或过期'
+            return None
+        self._last_aperture_at = time.monotonic()
+        return aperture
 
     def get_status(self, timeout=1.5):
         """读状态码/故障码/温度。失败返回 None。"""
@@ -200,46 +222,70 @@ class TwoFingerGripper(GripperBase):
         req = self._Getstatus.Request()
         req.gripper_id = self._id
         req.status = 'get_status'
-        res = self._rc_call(self._getstatus_cli, req, timeout)
+        started = time.monotonic()
+        res = self._rc_call(self._getstatus_cli, req, min(timeout, self._feedback_max_age))
         if res is None:
             return None
-        return (int(res.status), int(res.error), int(res.temp))
+        try:
+            status = (int(res.status), int(res.error), int(res.temp))
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return None
+        if (status == (0, 0, 0) or any(v < 0 or v > 255 for v in status)
+                or time.monotonic() - started > self._feedback_max_age):
+            self.last_error = '状态反馈无效、默认零值或过期'
+            return None
+        return status
 
     def wait_opened(self, timeout=CONFIRM_OPEN_TIMEOUT) -> bool:
-        """轮询开口度直到 ≥ APERTURE_OPEN_MIN。
-        反馈读不到时不阻塞流程（按盲发处理返回 True）。"""
-        t0 = time.time()
-        read_fail = 0
-        while time.time() - t0 < timeout:
-            a = self.get_aperture()
+        """轮询有效开口度直到 ≥ APERTURE_OPEN_MIN；缺反馈返回 False。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            a = self.get_aperture(timeout=min(1.5, deadline - time.monotonic()))
             if a is None:
-                read_fail += 1
-                if read_fail >= 3:
-                    self._node.get_logger().warn(
-                        f"[{self.name}] 开口度读取失败，跳过张开确认")
-                    return True
+                return False
             elif a >= APERTURE_OPEN_MIN:
                 self._node.get_logger().info(
                     f"[{self.name}] 张开到位（开口度 {a:.0f}）")
                 return True
             time.sleep(CONFIRM_POLL)
+        self.last_error = '张开反馈未在超时内达到目标开口度'
+        return False
+
+    def wait_closed(self, timeout=CONFIRM_OPEN_TIMEOUT) -> bool:
+        """三次独立读取均为闭合位置且稳定，才确认闭合动作完成。"""
+        deadline = time.monotonic() + timeout
+        last, stable = None, 0
+        while time.monotonic() < deadline:
+            aperture = self.get_aperture(timeout=min(1.5, deadline - time.monotonic()))
+            if aperture is None:
+                return False
+            stable = (stable + 1 if last is not None and aperture < APERTURE_OPEN_MIN
+                      and abs(aperture - last) <= 5.0 else 0)
+            if stable >= 3:
+                return True
+            last = aperture
+            time.sleep(CONFIRM_POLL)
+        self.last_error = '闭合反馈未在超时内停稳或夹爪仍张开'
         return False
 
     def is_grasping(self) -> bool:
         """判断是否夹住物体：现读开口度，> APERTURE_EMPTY_MAX 视为夹到。
-        第一次读数 ≤ 阈值时复测一次（可能还在闭合途中）。读不到不阻塞流程。"""
+        第一次读数 ≤ 阈值时复测一次（可能还在闭合途中）。读不到返回 False。"""
+        if not self._close_confirmed:
+            self.last_error = '闭合动作尚未确认，夹持状态未知'
+            return False
         a = self.get_aperture()
         if a is None:
-            return True
+            return False
         self._node.get_logger().info(f"[{self.name}] 当前开口度 {a:.0f}")
-        if a > APERTURE_EMPTY_MAX:
+        if APERTURE_EMPTY_MAX < a < APERTURE_OPEN_MIN:
             return True
         time.sleep(0.4)
         a = self.get_aperture()
         if a is None:
-            return True
+            return False
         self._node.get_logger().info(f"[{self.name}] 复测开口度 {a:.0f}")
-        return a > APERTURE_EMPTY_MAX
+        return APERTURE_EMPTY_MAX < a < APERTURE_OPEN_MIN
 
     # ---------------- 指令（写命令） ----------------
 
@@ -261,21 +307,26 @@ class TwoFingerGripper(GripperBase):
             if not self._ensure_clients():
                 self._node.get_logger().error(
                     f"[{self.name}] 夹爪服务客户端不可用，无法执行 setup")
-                return
+                return False
             req = self._Setclearerror.Request()
             req.gripper_id = self._id
             req.status = 'set_clearerror'
             if self._call_client(self._setclearerror_cli, req,
                                  'clearerror_accepted'):
                 self._node.get_logger().info(f"[{self.name}] 已清除故障")
+                return True
             else:
                 self._node.get_logger().warn(f"[{self.name}] 清除故障失败")
+                return False
 
     def open(self):
         """张开并确认到位；未确认自动重发重试，最多 COMMAND_RETRIES 次。
-        返回是否最终确认到位（反馈不可用时按盲发成功处理）。"""
+        返回是否最终确认命令回执和到位反馈，禁止自动盲发放行。"""
         with self._cmd_lock:
+            self.last_error = ''
+            self._close_confirmed = False
             if not self._ensure_clients():
+                self.last_error = '夹爪服务客户端不可用'
                 self._node.get_logger().error(
                     f"[{self.name}] 夹爪服务客户端不可用，无法张开")
                 return False
@@ -290,25 +341,30 @@ class TwoFingerGripper(GripperBase):
                     self._node.get_logger().warn(
                         f"[{self.name}] Setmovemax 无应答/未确认"
                         f"（第 {attempt}/{COMMAND_RETRIES} 次）")
-                if self.wait_opened():
+                if ack_ok and self.wait_opened():
                     if attempt > 1:
                         self._node.get_logger().info(
                             f"[{self.name}] 第 {attempt} 次尝试张开到位")
+                    self.last_error = ''
                     return True
                 self._node.get_logger().warn(
                     f"[{self.name}] 张开未到位，重试 "
                     f"{attempt}/{COMMAND_RETRIES}...")
             self._node.get_logger().warn(
                 f"[{self.name}] 张开未确认到位（已重试 {COMMAND_RETRIES} 次）")
+            self.last_error = self.last_error or '张开命令回执未确认'
             return False
 
     def close(self):
         # 闭到最小位置（力度 600，范围 50~1000；原来 200 偏小，瓶子容易滑）
         with self._cmd_lock:
+            self.last_error = ''
+            self._close_confirmed = False
             if not self._ensure_clients():
+                self.last_error = '夹爪服务客户端不可用'
                 self._node.get_logger().error(
                     f"[{self.name}] 夹爪服务客户端不可用，无法闭合")
-                return
+                return False
             req = self._Setmovemin.Request()
             req.speed = self._close_speed
             req.power = self._close_force
@@ -320,6 +376,8 @@ class TwoFingerGripper(GripperBase):
                 self._node.get_logger().warn(
                     f"[{self.name}] 闭合命令无应答/未确认"
                     f"（已重试 {COMMAND_RETRIES} 次）")
+                self.last_error = '闭合命令回执未确认'
+                return False
             # 闭合后持续保持抓取力，防止搬运/放置过程中回退松手
             time.sleep(0.1)
             req = self._Setmoveminhold.Request()
@@ -334,6 +392,10 @@ class TwoFingerGripper(GripperBase):
                 self._node.get_logger().warn(
                     f"[{self.name}] 保持力命令无应答/未确认"
                     f"（已重试 {COMMAND_RETRIES} 次）")
+                self.last_error = '保持力命令回执未确认'
+                return False
+            self._close_confirmed = self.wait_closed()
+            return self._close_confirmed
 
     def validate(self) -> bool:
         """检查夹爪服务是否在线。"""
@@ -343,13 +405,11 @@ class TwoFingerGripper(GripperBase):
                     f"[{self.name}] service_interfaces 不可用，"
                     "请确认已安装并 source install/setup.bash")
                 return False
-            req = self._Getstatus.Request()
-            req.gripper_id = self._id
-            req.status = 'get_status'
-            res = self._rc_call(self._getstatus_cli, req, timeout=10.0)
-            if res is not None:
+            status = self.get_status(timeout=10.0)
+            if status is not None and status[1] == 0:
                 self._node.get_logger().info(f"[{self.name}] 服务在线")
                 return True
+            self.last_error = self.last_error or '夹爪状态反馈缺失或存在故障'
             self._node.get_logger().warn(
                 f"[{self.name}] 服务不在线，请确认 Gripper_control_node 已启动")
             return False

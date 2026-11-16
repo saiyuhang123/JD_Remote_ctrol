@@ -3,8 +3,10 @@ import time
 import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
 from geometry_msgs.msg import PoseStamped, WrenchStamped
+from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 from std_srvs.srv import SetBool, Trigger
+from kybot_grasp.motion_confirmation import JOINT_NAMES
 
 
 class GraspRosInterface:
@@ -23,6 +25,12 @@ class GraspRosInterface:
         self.robot.create_subscription(
             WrenchStamped, '/force_torque_sensor_broadcaster/wrench',
             self._wrench_callback, 10)
+        self._joint_feedback_sub = self.robot.create_subscription(
+            JointState, '/joint_states', self._joint_feedback_callback, 10,
+            callback_group=self.callback_group)
+        self._tcp_feedback_sub = self.robot.create_subscription(
+            PoseStamped, '/tcp_pose_broadcaster/pose', self._tcp_feedback_callback, 10,
+            callback_group=self.callback_group)
         self.perception_enable = self.robot.create_client(
             SetBool, '/vision_perception/set_enabled')
         self.yolo_perception_enable = self.robot.create_client(
@@ -62,6 +70,39 @@ class GraspRosInterface:
         force = message.wrench.force
         self.controller.update_force((force.x, force.y, force.z))
 
+    def _feedback_stamp(self, message):
+        stamp = message.header.stamp
+        ns = stamp.sec * 1000000000 + stamp.nanosec
+        age = (self.robot.get_clock().now().nanoseconds - ns) / 1e9
+        return ns, age
+
+    def _joint_feedback_callback(self, message):
+        names = [next((n for n in message.name if n == expected or
+                       n.endswith('_' + expected)), None) for expected in JOINT_NAMES]
+        positions = dict(zip(message.name, message.position))
+        velocities = dict(zip(message.name, message.velocity))
+        stamp, age = self._feedback_stamp(message)
+        self.controller.motion_feedback.record(
+            'joints', [positions.get(n, float('nan')) for n in names],
+            [velocities.get(n, float('nan')) for n in names], stamp, age)
+
+    def _tcp_feedback_callback(self, message):
+        p, q = message.pose.position, message.pose.orientation
+        stamp, age = self._feedback_stamp(message)
+        self.controller.motion_feedback.record(
+            'tcp', (p.x, p.y, p.z, q.x, q.y, q.z, q.w), stamp=stamp, source_age=age)
+
+    def _control_response(self, response, action, owner, success_message, failure_message):
+        try:
+            response.success = action() is True
+            detail = (getattr(owner, 'last_motion_error', '')
+                      or getattr(owner, 'last_error', '') or '控制函数未返回 True，动作未确认')
+            response.message = success_message if response.success else failure_message + '：' + detail
+        except Exception as exc:
+            response.success = False
+            response.message = failure_message + '：控制异常 ' + str(exc)
+        return response
+
     def _grasp(self, _request, response):
         self.robot.get_logger().info('[服务] 收到抓取指令')
         response.success, response.message = self.controller.grasp()
@@ -74,38 +115,31 @@ class GraspRosInterface:
 
     def _open(self, _request, response):
         self.robot.get_logger().info('[服务] 收到张开指令')
-        result = self.controller.gripper.open()
-        response.success = result is not False
-        response.message = '夹爪张开失败（柔触可能未确认松气）' if result is False else '已张开'
-        return response
+        return self._control_response(
+            response, self.controller.gripper.open, self.controller.gripper,
+            '已张开', '夹爪张开失败（命令回执或张开/松气反馈未确认）')
 
     def _close(self, _request, response):
         self.robot.get_logger().info('[服务] 收到闭合指令')
-        result = self.controller.gripper.close()
-        response.success = result is not False
-        response.message = '夹爪闭合失败' if result is False else '已闭合'
-        return response
+        return self._control_response(
+            response, self.controller.gripper.close, self.controller.gripper,
+            '已闭合', '夹爪闭合失败（命令回执或闭合反馈未确认）')
 
     def _home(self, _request, response):
         self.robot.get_logger().info('[服务] 收到回零指令')
-        self.controller.home()
-        response.success = True
-        response.message = '已回零位'
-        return response
+        return self._control_response(
+            response, self.controller.home, self.controller, '已回零位', '回零失败')
 
     def _home2(self, _request, response):
         self.robot.get_logger().info('[服务] 收到回 Home2 指令')
-        self.controller.home2()
-        response.success = True
-        response.message = '已回 Home2 位姿'
-        return response
+        return self._control_response(
+            response, self.controller.home2, self.controller, '已回 Home2 位姿', '回 Home2 失败')
 
     def _ready(self, _request, response):
         self.robot.get_logger().info('[服务] 收到观察位姿指令')
-        self.controller.go_ready()
-        response.success = True
-        response.message = '已到' + self.controller.workflow.observation_label
-        return response
+        return self._control_response(
+            response, self.controller.go_ready, self.controller,
+            '已到' + self.controller.workflow.observation_label, '到观察位姿失败')
 
     def _place(self, _request, response):
         self.robot.get_logger().info('[服务] 收到放置指令')

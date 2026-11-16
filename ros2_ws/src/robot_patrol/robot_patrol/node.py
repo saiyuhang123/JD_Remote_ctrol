@@ -1724,6 +1724,7 @@ class PatrolNode(Node):
                 message = str(changes.pop("message", "") or "正在返回待命点")
                 self._publish_return_status(state=state, message=message)
 
+            self._depart_point(flags=flags)
             nav_result = driver.navigate(home, flags, status_callback)
             if nav_result == "SUCCEEDED":
                 self._publish_return_status(

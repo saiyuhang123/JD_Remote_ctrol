@@ -18,6 +18,7 @@ from scipy.spatial.transform import Rotation as Rot
 import rclpy
 from rclpy.executors import MultiThreadedExecutor
 from kybot_grasp.grasp_workflow import GraspPhase
+from kybot_grasp.motion_confirmation import MotionCheck, MotionFeedback
 
 from elite_robot_example.robot_cartesian_control import (
     RobotCartesianControl,
@@ -194,6 +195,10 @@ class YoloGrasp:
         self._llm_clear_time = 0.0
         self.latest_force = None
         self.latest_force_time = 0.0
+        self.motion_feedback = MotionFeedback()
+        self._motion_target = {}
+        self.last_motion_status = 'idle'
+        self.last_motion_error = ''
         self.ros = GraspRosInterface(self) if configure_ros else None
 
         # ---- 手眼标定（补拍位姿规划用：相机系→法兰系）----
@@ -332,6 +337,7 @@ class YoloGrasp:
                 return None
             # 等本步走完，中途触力立即停
             start = time.time()
+            motion_check = MotionCheck(self.motion_feedback, **self._motion_target)
             while time.time() - start < 10.0:
                 if self.latest_force is not None:
                     dvec = self.latest_force - base
@@ -363,9 +369,7 @@ class YoloGrasp:
                                 self.send_stopl()
                             time.sleep(0.3)
                             return True
-                tcp2 = self.robot.get_tcp_pose()
-                if tcp2 is not None and \
-                        np.linalg.norm(np.array(tcp2[0]) - nxt) < 0.002:
+                if motion_check.poll() == 'done':
                     break
                 time.sleep(0.01)
             else:
@@ -383,27 +387,20 @@ class YoloGrasp:
                                 joint_space=False):
         """闭合夹爪（攥紧段），闭合过程中监测挤压力（模长），超阈值就上抬
         一小段卸力。防止收拢时挤压物体导致力控报警。返回累计上抬量（米）；
-        柔触实际正压未达到设定值时返回 None，且不执行任何上抬。"""
+        闭合或压力未确认、卸力运动失败时返回 None。"""
         base = self._force_baseline(0.3)
-        if self.gripper.name == 'soft_touch':
-            # 柔触 close() 现在返回真实 ack 结果；失败时保持当前位姿，
-            # 不进入压力等待，也不允许任何上抬。
-            if not self.gripper.close():
-                print("   !! 柔触闭合命令失败，保持当前位姿")
-                return None
-        else:
-            self.gripper.close()
+        if self.gripper.close() is not True:
+            print("   !! 夹爪闭合未确认，保持当前位姿")
+            return None
         lifted = 0.0
         if self.gripper.name == 'soft_touch':
             lower = (self.gripper.pressure_limit
                      - self.gripper.pressure_tolerance)
             upper = (self.gripper.pressure_limit
                      + self.gripper.pressure_tolerance)
-            print(f"   [柔触] 保持当前位姿，等待实际正压进入 "
+            print(f"   [柔触] 实际正压已确认进入 "
                   f"{lower:.0f}~{upper:.0f} kPa...")
-            if not self.gripper.wait_pressure_ready():
-                print("   !! 柔触正压未达标，禁止上抬")
-                return None
+            # close() 已等待新的实际正压达标。
             # 实际正压达标后，才允许原有卸力逻辑产生上抬。
             t_end = time.time() + 0.5
         else:
@@ -420,10 +417,12 @@ class YoloGrasp:
                         target = np.array(tcp[0]) + step * up_dir_base
                         print(f"   [卸力] 闭合挤压力 {df:.1f}N > {threshold}N，"
                               f"上抬 {step*1000:.0f}mm")
-                        self.move_keep_orientation(
+                        move_ok = self.move_keep_orientation(
                             target, a=0.3, v=0.02,
                             joint_space=joint_space)
-                        self.wait_motion_done(timeout=5.0)
+                        if not move_ok or not self.wait_motion_done(
+                                timeout=5.0, **self._motion_target):
+                            return None
                         lifted += step
                         t_end = time.time() + 0.5  # 抬完留点时间让夹爪走完
             time.sleep(0.02)
@@ -439,6 +438,7 @@ class YoloGrasp:
 
     # ---------------- 运动原语 ----------------
     def send_movej(self, joints_rad, a=MOVEJ_A, v=MOVEJ_V):
+        self._motion_target = {'target_joints': list(joints_rad)}
         j = ", ".join(f"{x:.6f}" for x in joints_rad)
         self._send(f"def prog():\n    movej([{j}], a={a:.3f}, v={v:.3f}, r=0)\nend")
 
@@ -450,6 +450,7 @@ class YoloGrasp:
         笛卡尔 IK 翻转/扭动问题（旧版 visual_grasp_test.py 全程 movej
         是正常的）。
         """
+        self._motion_target = {}
         q_guess = self.robot.get_joint_positions()
         if q_guess is None:
             print("   !! 无法读取当前关节角")
@@ -468,6 +469,7 @@ class YoloGrasp:
         self._send(f"def prog():\n    stopj({a})\nend")
 
     def send_movel_keep_orientation(self, pos, a=MOVEL_A, v=MOVEL_V):
+        self._motion_target = {}
         self.spin(5)
         tcp = self.robot.get_tcp_pose()
         if tcp is None:
@@ -476,6 +478,7 @@ class YoloGrasp:
         rx, ry, rz = quat_to_rotvec(*q)
         print(f"  [movel ROTVEC] rx={rx:.6f} ry={ry:.6f} rz={rz:.6f}")
         p = ", ".join(f"{x:.6f}" for x in (*pos, rx, ry, rz))
+        self._motion_target = {'target_tcp': (list(pos), list(q))}
         self._send(f"def prog():\n    movel([{p}], a={a:.3f}, v={v:.3f})\nend")
         return True
 
@@ -487,6 +490,7 @@ class YoloGrasp:
         rot 可显式传入目标旋转矩阵（默认为当前关节角的 FK）。
         其他夹爪保持原 movel 行为不变。
         """
+        self._motion_target = {}
         if not joint_space:
             return self.send_movel_keep_orientation(pos, a=a, v=v)
         if rot is None:
@@ -501,42 +505,63 @@ class YoloGrasp:
         self.ros.publish_script(script)
         print(f"  >> 已发送:\n{script}")
 
-    def wait_motion_done(self, timeout=30.0, settle_eps=0.0008):
-        start = time.time()
-        last, stable = None, 0
-        while time.time() - start < timeout:
-            self.spin(5, 0.02)
-            tcp = self.robot.get_tcp_pose()
-            if tcp is None:
-                continue
-            pos = np.array(tcp[0])
-            if (last is not None and time.time() - start > 1.0
-                    and np.linalg.norm(pos - last) < settle_eps):
-                stable += 1
-                if stable >= 5:
-                    return True
-            else:
-                stable = 0
-            last = pos
+    def wait_motion_done(self, timeout=30.0, settle_eps=0.0008,
+                         target_joints=None, target_tcp=None,
+                         joint_tolerance=0.01, position_tolerance=0.003,
+                         orientation_tolerance=0.02, feedback_max_age=0.5,
+                         velocity_tolerance=0.01):
+        """True 仅表示新鲜反馈到达目标且各关节已停止。
+
+        target_tcp=(position[3], quaternion_xyzw[4])；角度单位 rad，位置单位 m。
+        无目标只做稳定性检查，返回 False，last_motion_status='stable_only'
+        表示弱确认，不能作为到位成功。反馈须为等待开始后收到的不同源帧。
+        """
+        check = MotionCheck(
+            self.motion_feedback, target_joints, target_tcp, settle_eps,
+            joint_tolerance, position_tolerance, orientation_tolerance,
+            feedback_max_age, velocity_tolerance)
+        deadline = time.monotonic() + timeout
+        self.last_motion_error = ''
+        self.last_motion_status = 'feedback_stale'
+        while time.monotonic() < deadline:
+            status = check.poll()
+            if status != 'waiting_feedback':
+                self.last_motion_status = status
+            if status == 'done':
+                return True
+            if status in ('stable_only', 'invalid_target'):
+                break
             time.sleep(0.05)
+        self.last_motion_error = {
+            'stable_only': '未提供目标，仅确认稳定（弱确认）',
+            'invalid_target': '目标位姿无效',
+            'feedback_stale': '关节/TCP反馈缺失、过期或未更新',
+            'target_error': '目标误差超限，可能未启动、被拒绝或中途停止',
+            'moving': '关节速度未降至停止阈值',
+            'settling': '目标处未持续停稳',
+        }.get(self.last_motion_status, '运动完成确认超时')
+        print('   !! ' + self.last_motion_error)
         return False
 
     def wait_motion_done_force_guarded(self, base, threshold,
                                        hits=FORCE_APPROACH_HITS,
-                                       timeout=15.0, settle_eps=0.0008):
-        """等运动到位（位置稳定）并同时监控力。
+                                       timeout=15.0, settle_eps=0.0008,
+                                       target_joints=None, target_tcp=None):
+        """用相同的目标/新鲜反馈/停止判据等运动到位，并同时监控力。
 
         返回：
-          'done'      位置已稳定到位
+          'done'      目标已确认到位且关节停止
           'triggered' 力变化超过 threshold，已发 stopj
           'timeout'   超时未稳定
+          'stable_only' 无目标，仅稳定（弱确认）
+          'invalid_target' 目标格式或数值无效
         必须等位置真正稳定，否则后续用 get_tcp_pose() 算下一点会拿到
         旧位姿，导致关节大幅摆回（跑偏）。
         """
-        start = time.time()
-        last, stable = None, 0
+        start = time.monotonic()
+        check = MotionCheck(self.motion_feedback, target_joints, target_tcp, settle_eps)
         force_hits = 0
-        while time.time() - start < timeout:
+        while time.monotonic() - start < timeout:
             self.spin(5, 0.02)
             if self.latest_force is not None:
                 dvec = self.latest_force - base
@@ -551,18 +576,11 @@ class YoloGrasp:
                         return 'triggered'
                 else:
                     force_hits = 0
-            tcp = self.robot.get_tcp_pose()
-            if tcp is None:
-                continue
-            pos = np.array(tcp[0])
-            if (last is not None and time.time() - start > 1.0
-                    and np.linalg.norm(pos - last) < settle_eps):
-                stable += 1
-                if stable >= 5:
-                    return 'done'
-            else:
-                stable = 0
-            last = pos
+            status = check.poll()
+            if status == 'done':
+                return 'done'
+            if status in ('stable_only', 'invalid_target'):
+                return status
             time.sleep(0.05)
         return 'timeout'
 
@@ -668,7 +686,7 @@ class YoloGrasp:
         print("   [补拍] 移动到补拍位姿...")
         self._reshoot_moved = True
         self.send_movej(joints)
-        if not self.wait_motion_done():
+        if not self.wait_motion_done(**self._motion_target):
             print("   [补拍] 移动超时，沿用首次估计")
             self._set_perception(True)
             return None
@@ -756,7 +774,7 @@ class YoloGrasp:
             print(f"   [观察] 预备位姿无目标，转观察位姿 "
                   f"{i+1}/{len(poses)}...")
             self.send_movej(pose)
-            if not self.wait_motion_done():
+            if not self.wait_motion_done(**self._motion_target):
                 print("   [观察] 移动超时，试下一个")
                 continue
             time.sleep(0.5)  # 停稳
@@ -802,7 +820,7 @@ class YoloGrasp:
         else:
             print("0. movej 到抓取预备位姿...")
         self.send_movej(observe_pose)
-        if not self.wait_motion_done():
+        if not self.wait_motion_done(**self._motion_target):
             print("   !! 到观察位姿超时，放弃")
             return False, "到观察位姿超时"
         self.spin(10)  # 等机械臂完全停稳
@@ -837,10 +855,9 @@ class YoloGrasp:
             # 目标已锁存（或抓取失败），关闭识别省算力
             self._set_perception(False)
 
-        # 柔触正压未达标时，禁止自动上抬/回 Home2；保持当前位姿
-        # 并返回失败，等待人工检查气路和压力反馈。
+        # 闭合、压力或卸力运动未确认时，保持当前位姿并返回失败。
         if self._suppress_auto_home:
-            print("   !! 安全保持：柔触正压未达标，机械臂不上抬、不归位")
+            print("   !! 安全保持：夹爪或卸力运动未确认，机械臂不上抬、不归位")
             return ok, msg
 
         # 二指 grasp_hold：直接去示教放置位（跳过 Home2），等 place 张开。
@@ -851,17 +868,19 @@ class YoloGrasp:
                 and self.place_joints is not None):
             print("   [归位] 抓取成功，直接去示教放置位...")
             self.send_movej(self.place_joints)
-            if not self.wait_motion_done():
+            if not self.wait_motion_done(**self._motion_target):
                 print("   !! 到放置位超时，退回 Home2")
-                self.home2()
+                recovered = self.home2()
+                return False, "到放置位未确认" + ("，已退回 Home2" if recovered else "，退回 Home2 也失败")
         else:
-            self.home2()
+            if self.home2() is not True:
+                return False, "回 Home2 失败：" + self.last_motion_error
 
         # 抓取成功且已归位后，按调用方式决定是否松开机械手
         if ok and release_after:
             print("   [归位] 抓取成功，松开机械手...")
             open_result = self.gripper.open()
-            if open_result is False:
+            if open_result is not True:
                 print("   !! 归位后松开机械手失败，物体可能仍被夹持")
                 return False, "归位后松开机械手失败"
         elif ok:
@@ -910,7 +929,8 @@ class YoloGrasp:
                 # 从拍照位姿直接 IK 预抓取点容易出翻转/奇异解，
                 # 先回预备位姿再走正常抓取流程
                 print("   [补拍] 回预备位姿...")
-                self.go_ready()
+                if self.go_ready() is not True:
+                    return False, "补拍后返回观察位姿失败：" + self.last_motion_error
 
         # 悬挂模式：走专用流程（下托包络 + 拉拽摘取，不用力控下探）
         if GRASP_MODE == 'hanging':
@@ -1004,12 +1024,12 @@ class YoloGrasp:
 
             # 3. 张开，movej 到预抓取点
             print(f"4. 张开 [{gripper.name}]，movej 到预抓取点...")
-            if gripper.open() is False:
+            if gripper.open() is not True:
                 print("   !! 夹爪张开失败，放弃")
                 return False, "夹爪张开失败"
             time.sleep(0.5)
             self.send_movej(joint_target)
-            if not self.wait_motion_done():
+            if not self.wait_motion_done(**self._motion_target):
                 print("   !! 运动超时，放弃")
                 return False, "movej 运动超时"
             # 二指/柔触地面抓取：控制器 movel 在这个低位姿会出现笛卡尔 IK 翻转，
@@ -1044,8 +1064,8 @@ class YoloGrasp:
                 if not ok:
                     return False, "无法读取当前位姿"
                 status = self.wait_motion_done_force_guarded(
-                    base, FORCE_APPROACH_THRESHOLD)
-                if status == 'timeout':
+                    base, FORCE_APPROACH_THRESHOLD, **self._motion_target)
+                if status not in ('done', 'triggered'):
                     print("   !! 快速接近超时，放弃")
                     return False, "快速接近超时"
                 if status == 'triggered':
@@ -1058,7 +1078,7 @@ class YoloGrasp:
                     self.move_keep_orientation(pre_flange, a=0.5, v=0.12,
                                                joint_space=True,
                                                rot=grasp_rot)
-                    if not self.wait_motion_done():
+                    if not self.wait_motion_done(**self._motion_target):
                         return False, "快速接近收回超时"
                     # 重拍：清空旧目标，等感知节点发来新检测帧
                     self.latest_target = None
@@ -1086,7 +1106,7 @@ class YoloGrasp:
                 if not ok:
                     print("   !! 无法读取当前位姿，放弃")
                     return False, "无法读取当前位姿"
-                if not self.wait_motion_done():
+                if not self.wait_motion_done(**self._motion_target):
                     print("   !! movel 接近超时，放弃")
                     return False, "movel 接近超时"
             break
@@ -1113,7 +1133,7 @@ class YoloGrasp:
                                            joint_space=True, rot=grasp_rot)
             else:
                 self.send_movel_keep_orientation(pre_flange)
-            self.wait_motion_done()
+            self.wait_motion_done(**self._motion_target)
             return False, "未触到物体（抓空）"
 
         # 灵巧手闭手前上抬 3mm，其他末端保持原来的上抬量。
@@ -1130,7 +1150,7 @@ class YoloGrasp:
             ok = self.send_movel_keep_orientation(lift_flange)
         if not ok:
             return False, "无法读取当前位姿"
-        if not self.wait_motion_done():
+        if not self.wait_motion_done(**self._motion_target):
             print("   !! 上抬超时，放弃")
             return False, "触力后上抬超时"
 
@@ -1141,20 +1161,19 @@ class YoloGrasp:
             V_UP_IN_BASE, joint_space=joint_space)
         if close_lifted is None:
             self._suppress_auto_home = True
-            return False, (f"柔触正压未达到 "
-                           f"{gripper.pressure_limit:.0f} kPa，已保持当前位姿")
+            return False, "夹爪闭合、压力或卸力运动未确认，已保持当前位姿"
 
         # 5'. 空夹检测：闭合停稳后开口度≈全闭 = 没夹到，退回放弃
-        #     （读不到开口度的夹爪 is_grasping 恒真，不影响原流程）
-        if not self.gripper.is_grasping():
+        #     反馈未知也按失败处理，不带着未确认的物体继续搬运。
+        if self.gripper.is_grasping() is not True:
             print("   !! 空夹（开口度≈全闭，未夹到物体），退回预抓取点")
             if joint_space:
                 self.move_keep_orientation(pre_flange, a=0.5, v=0.12,
                                            joint_space=True, rot=grasp_rot)
             else:
                 self.send_movel_keep_orientation(pre_flange)
-            self.wait_motion_done()
-            return False, "未夹到物体（空夹）"
+            self.wait_motion_done(**self._motion_target)
+            return False, "未确认夹住物体（空夹或反馈无效）"
 
         # 6. 退回
         self.run_state.advance(GraspPhase.RETRACTING)
@@ -1167,7 +1186,7 @@ class YoloGrasp:
         if not ok:
             print("   !! 无法读取当前位姿")
             return False, "退回失败（无法读取位姿，物体可能已夹住）"
-        if not self.wait_motion_done():
+        if not self.wait_motion_done(**self._motion_target):
             return False, "退回超时（物体可能已夹住，注意检查）"
 
         print(f"======= 抓取完成 [{gripper.name}] =======\n")
@@ -1221,27 +1240,29 @@ class YoloGrasp:
 
         # 1. 张开，movej 到侧后方预抓取点
         print("1. 张开，movej 到预抓取点...")
-        if gripper.open() is False:
+        if gripper.open() is not True:
             print("   !! 夹爪张开失败，放弃")
             return False, "夹爪张开失败"
         time.sleep(0.5)
         self.send_movej(joint_target)
-        if not self.wait_motion_done():
+        if not self.wait_motion_done(**self._motion_target):
             return False, "movej 运动超时"
 
         # 2. movel 水平前伸到托取位
         print("2. movel 前伸下托...")
         if not self.send_movel_keep_orientation(reach_flange, v=0.03):
             return False, "无法读取当前位姿"
-        if not self.wait_motion_done():
+        if not self.wait_motion_done(**self._motion_target):
             return False, "movel 前伸超时"
 
         # 3. 闭合（无桌面，直接握紧即可）
         print(f"3. 闭合 [{gripper.name}]...")
-        if gripper.close() is False:
+        if gripper.close() is not True:
             print("   !! 夹爪闭合失败")
             return False, "夹爪闭合失败"
         time.sleep(gripper.close_delay)
+        if gripper.is_grasping() is not True:
+            return False, "未确认夹住物体（空夹或反馈无效）"
 
         # 4. 摘取：movel 下拉拽断果柄（已注释：不需要下拉动作）
         # print("4. 摘取（下拉）...")
@@ -1255,7 +1276,7 @@ class YoloGrasp:
         print("5. movel 退回...")
         if not self.send_movel_keep_orientation(pre_flange):
             return False, "退回失败（物体可能已夹住）"
-        if not self.wait_motion_done():
+        if not self.wait_motion_done(**self._motion_target):
             return False, "退回超时（物体可能已夹住，注意检查）"
 
         print(f"--- 悬挂抓取完成 [{gripper.name}] ---\n")
@@ -1264,19 +1285,26 @@ class YoloGrasp:
     def home(self):
         print("回零位...")
         self.send_movej(self.workflow.home_joints)
-        if self.wait_motion_done():
+        result = self.wait_motion_done(target_joints=self.workflow.home_joints)
+        if result:
             print("已回零")
+        return result
 
     def home2(self):
         print("回 Home2 位姿...")
         self.send_movej(self.workflow.home2_joints)
-        if self.wait_motion_done():
+        result = self.wait_motion_done(target_joints=self.workflow.home2_joints)
+        if result:
             print("已到 Home2 位姿")
+        return result
 
     def go_ready(self):
-        self.send_movej(self._observe_pose())
-        if self.wait_motion_done():
+        target = self._observe_pose()
+        self.send_movej(target)
+        result = self.wait_motion_done(target_joints=target)
+        if result:
             print('已到' + self.workflow.observation_label)
+        return result
 
     def place(self):
         self.run_state.advance(GraspPhase.PLACING)
@@ -1294,13 +1322,13 @@ class YoloGrasp:
         # 1. movej 到放置位姿
         print("1. movej 到放置位姿...")
         self.send_movej(self.place_joints)
-        if not self.wait_motion_done():
+        if not self.wait_motion_done(**self._motion_target):
             print("   !! 运动超时，放弃")
             return False, "movej 到放置位姿超时"
 
         # 2. 张手放下
         print(f"2. 张开 [{self.gripper.name}] 放下物体...")
-        if self.gripper.open() is False:
+        if self.gripper.open() is not True:
             print("   !! 张开失败，禁止回 Home2（物体可能仍被夹持）")
             return False, "张开放置失败，禁止回 Home2（物体可能仍被夹持）"
         time.sleep(self.gripper.close_delay)
@@ -1309,7 +1337,7 @@ class YoloGrasp:
         #    柔触三指走专用 Home2 位，其他夹爪保持原 HOME2 不变
         print("3. 退回 Home2 位姿...")
         self.send_movej(self.workflow.home2_joints)
-        if not self.wait_motion_done():
+        if not self.wait_motion_done(**self._motion_target):
             return False, "退回 Home2 超时（物体已放下）"
 
         print(f"======= 放置完成 [{self.gripper.name}] =======\n")
@@ -1364,7 +1392,7 @@ def main():
             return
     else:
         setup_result = g.gripper.setup()
-        if setup_result is False:
+        if setup_result is not True:
             print("错误：夹爪初始化失败（例如柔触压力参数下发失败），yolo_grasp 退出")
             executor.shutdown()
             g.robot.destroy_node()
@@ -1409,10 +1437,10 @@ def main():
                         print(f"  结果: {'成功' if ok else '失败'} - {msg}")
                     elif cmd == 'o':
                         open_ok = g.gripper.open()
-                        print("  已张开" if open_ok is not False else "  张开失败")
+                        print("  已张开" if open_ok is True else "  张开失败")
                     elif cmd == 'c':
                         close_ok = g.gripper.close()
-                        print("  已闭合" if close_ok is not False else "  闭合失败")
+                        print("  已闭合" if close_ok is True else "  闭合失败")
                     elif cmd == 'p':
                         if g.latest_target is None:
                             print("  无目标")

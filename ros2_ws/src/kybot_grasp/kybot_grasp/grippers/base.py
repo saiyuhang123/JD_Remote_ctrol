@@ -14,6 +14,8 @@ class GripperBase(ABC):
     主程序（yolo_grasp.py）通过本接口统一操作不同夹爪。
     """
 
+    last_error = ''
+
     # ---- 子类必须覆盖的属性 ----
 
     @property
@@ -96,23 +98,24 @@ class GripperBase(ABC):
         ...
 
     @abstractmethod
-    def open(self):
-        """张开/释放。"""
+    def open(self) -> bool:
+        """张开/释放。仅确认成功时返回 True；失败或未知返回 False。"""
         ...
 
     def close_cage(self):
         """半闭合成笼（两段式闭合第一段）。默认不支持半闭合，
         退化为直接闭合；支持的夹爪（如灵巧手）应覆盖。"""
-        self.close()
+        return self.close()
 
     @abstractmethod
-    def close(self):
-        """闭合/抓取。"""
+    def close(self) -> bool:
+        """闭合/抓取。仅确认成功时返回 True；失败或未知返回 False。"""
         ...
 
     def validate(self) -> bool:
         """启动自检：检查控制通道是否连通。返回 True 表示就绪。"""
-        return True
+        self.last_error = '未实现控制通道自检'
+        return False
 
     def wait_ready(self, timeout: float = 30.0) -> bool:
         """启动自检：等待控制通道就绪（最多 timeout 秒）。
@@ -128,5 +131,6 @@ class GripperBase(ABC):
         return self.validate()
 
     def is_grasping(self) -> bool:
-        """可选：判断是否夹住物体。默认返回 True（不阻塞流程）。"""
-        return True
+        """未实现夹持反馈的夹爪返回 False（未知），禁止默认放行。"""
+        self.last_error = '未实现夹持反馈，无法确认抓取'
+        return False

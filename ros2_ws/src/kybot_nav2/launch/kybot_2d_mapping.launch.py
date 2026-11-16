@@ -16,6 +16,7 @@ def generate_launch_description():
         DeclareLaunchArgument('start_chassis', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('enable_control', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('enable_patrol', default_value='false'),
+        DeclareLaunchArgument('enable_polish', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('enable_recorded_routes', default_value='false'),
         DeclareLaunchArgument('rviz', default_value='false', choices=['true', 'false']),
         OpaqueFunction(function=partial(configure_2d, mapping=True)),

@@ -36,6 +36,8 @@
   <exec_depend>twist_mux</exec_depend>
   <exec_depend>patrol_interfaces</exec_depend>
   <exec_depend>robot_patrol</exec_depend>
+  <exec_depend>elite_polish_app</exec_depend>
+  <exec_depend>kybot_brain</exec_depend>
   <exec_depend>rviz2</exec_depend>
   <test_depend>python3-pytest</test_depend>
   <export>

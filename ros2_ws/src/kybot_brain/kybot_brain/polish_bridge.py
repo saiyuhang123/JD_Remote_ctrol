@@ -32,8 +32,13 @@ class PolishBridge(Node):
         self._cond = threading.Condition()
         self._busy = False
         self._cancel_requested = False
+        self._run_id = 0
+        self._active_run_id = None
+        self._result_run_id = None
+        self._detail_run_id = None
         self._last_result = None
         self._last_detail = ''
+        self._fault_latched = False
         self._state = 'IDLE'
 
         self._cmd_pub = self.create_publisher(
@@ -85,51 +90,81 @@ class PolishBridge(Node):
 
     def _on_result(self, msg):
         with self._cond:
-            self._last_result = int(msg.data)
-            self._cond.notify_all()
-        self.get_logger().info('收到打磨底层结果码: %d' % msg.data)
+            run_id = self._active_run_id
+            if run_id is None or not self._busy:
+                accepted = False
+            else:
+                accepted = True
+                self._result_run_id = run_id
+                self._last_result = int(msg.data)
+                self._cond.notify_all()
+        if accepted:
+            self.get_logger().info(
+                '收到打磨任务 %d 的底层结果码: %d' % (run_id, msg.data))
+        else:
+            self.get_logger().warning('忽略空闲期迟到的打磨结果码: %d' % msg.data)
 
     def _on_detail(self, msg):
         with self._cond:
+            if self._active_run_id is None or not self._busy:
+                return
+            self._detail_run_id = self._active_run_id
             self._last_detail = msg.data.strip()
             self._cond.notify_all()
 
     def _begin(self):
         with self._cond:
-            if self._busy:
-                return False
+            if self._busy or self._fault_latched:
+                return None
+            self._run_id += 1
+            self._active_run_id = self._run_id
             self._busy = True
             self._cancel_requested = False
+            self._result_run_id = None
+            self._detail_run_id = None
             self._last_result = None
             self._last_detail = ''
-            return True
+            return self._run_id
 
-    def _finish(self):
+    def _finish(self, run_id):
         with self._cond:
+            if self._active_run_id != run_id:
+                return
             self._busy = False
+            self._active_run_id = None
             self._cancel_requested = False
             self._cond.notify_all()
 
-    def _wait_for(self, expected, timeout):
+    def _latch_fault(self, run_id, detail):
+        with self._cond:
+            if self._active_run_id != run_id:
+                return
+            self._fault_latched = True
+            self._busy = True
+            self._cond.notify_all()
+        self._publish_state('FAULT_LATCHED', detail)
+
+    def _wait_for(self, run_id, expected, timeout):
         deadline = time.monotonic() + timeout
         with self._cond:
-            while self._last_result not in expected:
+            while (self._result_run_id != run_id
+                   or self._last_result not in expected):
                 remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
+                if remaining <= 0.0 or self._active_run_id != run_id:
                     return None
                 self._cond.wait(timeout=min(0.5, remaining))
             return self._last_result
 
-    def _wait_for_detail(self, timeout=0.5):
+    def _wait_for_detail(self, run_id, timeout=0.5):
         """结果码和详细原因来自两个话题，容忍 DDS 跨话题到达乱序。"""
         deadline = time.monotonic() + timeout
         with self._cond:
-            while not self._last_detail:
+            while self._detail_run_id != run_id or not self._last_detail:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0.0:
+                if remaining <= 0.0 or self._active_run_id != run_id:
                     break
                 self._cond.wait(timeout=remaining)
-            return self._last_detail
+            return self._last_detail if self._detail_run_id == run_id else ''
 
     def _request_safe_cancel(self):
         """命令5由底层负责关打磨头、退出力控、安全退刀并回 Home2。"""
@@ -141,16 +176,21 @@ class PolishBridge(Node):
             response.message = ('打磨底层未就绪: 请检查 ysURForceAppControl '
                                 '和 /elite_forceapp_cmd_result')
             return response
-        if not self._begin():
+        run_id = self._begin()
+        if run_id is None:
             response.success = False
-            response.message = '已有打磨/回位任务正在执行'
+            response.message = ('打磨故障已锁存，请检查底层并重启桥接'
+                                if self._fault_latched
+                                else '已有打磨/回位任务正在执行')
             return response
 
-        self._publish_state('RUNNING', '已下发命令3（深度视觉+自动打磨）')
-        self._publish_command(3)
+        confirmed = False
         try:
-            result = self._wait_for({104, 204, 205}, self._run_timeout)
-            detail = self._wait_for_detail() if result is not None else ''
+            self._publish_state('RUNNING', '已下发命令3（深度视觉+自动打磨）')
+            self._publish_command(3)
+            result = self._wait_for(run_id, {104, 204, 205}, self._run_timeout)
+            confirmed = result is not None
+            detail = self._wait_for_detail(run_id) if confirmed else ''
             if result == 104:
                 response.success = True
                 response.message = detail or '打磨成功并已回 Home2'
@@ -165,16 +205,15 @@ class PolishBridge(Node):
                 self._publish_state('FAILED', response.message)
             elif result is None:
                 self._request_safe_cancel()
-                # 超时本身是失败，但仍等待底层完成退刀和 Home2，避免任务线程
-                # 提前释放后又接收下一条移动命令。
-                # 104 也确认命令3已正常完成并回 Home2；它可能在
-                # 超时边界与取消命令交错到达。
-                safe_result = self._wait_for({104, 204, 205}, self._home_timeout)
+                # 超时后仍须收到本任务的收尾终态；未确认时保持 busy 并锁存故障。
+                safe_result = self._wait_for(
+                    run_id, {104, 204, 205}, self._home_timeout)
+                confirmed = safe_result in (104, 204, 205)
                 response.success = False
                 response.message = (
                     '打磨等待超时，安全取消后已回 Home2'
-                    if safe_result in (104, 204, 205)
-                    else '打磨等待超时，已请求安全取消，但未确认回到 Home2')
+                    if confirmed else
+                    '打磨等待超时，安全取消未确认；故障已锁存，禁止新任务')
                 self._publish_state('FAILED', response.message)
             else:
                 response.success = False
@@ -182,10 +221,17 @@ class PolishBridge(Node):
                 self._publish_state('FAILED', response.message)
             return response
         finally:
-            self._finish()
+            if confirmed:
+                self._finish(run_id)
+            else:
+                self._latch_fault(run_id, response.message or '打磨任务状态未确认')
 
     def _cancel(self, _request, response):
         with self._cond:
+            if self._fault_latched:
+                response.success = False
+                response.message = '打磨停止未确认，故障已锁存；请检查底层并重启桥接'
+                return response
             if not self._busy:
                 response.success = False
                 response.message = '当前没有打磨任务'
@@ -202,24 +248,33 @@ class PolishBridge(Node):
             response.success = False
             response.message = '打磨底层未就绪'
             return response
-        if not self._begin():
+        run_id = self._begin()
+        if run_id is None:
             response.success = False
-            response.message = '已有打磨/回位任务正在执行'
+            response.message = ('打磨故障已锁存，请检查底层并重启桥接'
+                                if self._fault_latched
+                                else '已有打磨/回位任务正在执行')
             return response
-        self._publish_state('HOMING', '关闭打磨头并回 Home2')
+        confirmed = False
         try:
+            self._publish_state('HOMING', '关闭打磨头并回 Home2')
             self._publish_command(0)
-            result = self._wait_for({100, 204, 205}, self._home_timeout)
+            result = self._wait_for(run_id, {100, 204, 205}, self._home_timeout)
             # 若底层原本正由手动命令执行打磨，命令0会把它安全取消并返回
             # 204/205；这两种结果同样确认机械臂已经到 Home2。
-            response.success = result in (100, 204, 205)
-            response.message = ('机械臂已回 Home2' if response.success
-                                else '回 Home2 等待超时')
+            confirmed = result in (100, 204, 205)
+            response.success = confirmed
+            response.message = (
+                '机械臂已回 Home2' if confirmed else
+                '回 Home2 等待超时；故障已锁存，禁止新任务')
             self._publish_state(
-                'IDLE' if response.success else 'FAILED', response.message)
+                'IDLE' if confirmed else 'FAILED', response.message)
             return response
         finally:
-            self._finish()
+            if confirmed:
+                self._finish(run_id)
+            else:
+                self._latch_fault(run_id, response.message or '回位状态未确认')
 
     def _get_status(self, _request, response):
         with self._cond:

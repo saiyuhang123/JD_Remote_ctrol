@@ -49,6 +49,7 @@ class SoftTouchGripper(GripperBase):
         self._pressure_value = None
         self._pressure_time = 0.0
         self._pressure_seq = 0
+        self.last_error = ''
         self._pressure_sub = robot_node.create_subscription(
             Float32, '/gripper_pressure', self._pressure_cb, 10)
 
@@ -72,7 +73,7 @@ class SoftTouchGripper(GripperBase):
     def _pressure_cb(self, msg):
         """缓存柔触控制器轮询发布的实际正压值（kPa）。"""
         self._pressure_value = float(msg.data)
-        self._pressure_time = time.time()
+        self._pressure_time = time.monotonic()
         self._pressure_seq += 1
 
     @property
@@ -114,8 +115,8 @@ class SoftTouchGripper(GripperBase):
             self._node.get_logger().error(
                 f'[{self.name}] /gripper_command 客户端不可用')
             return False
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             try:
                 if self._gripper_cli.service_is_ready():
                     return True
@@ -200,12 +201,15 @@ class SoftTouchGripper(GripperBase):
                                timeout: float = OPEN_RELEASE_TIMEOUT,
                                max_pressure: float = OPEN_RELEASE_PRESSURE_MAX_KPA) -> bool:
         """等待实际正压降到 max_pressure 以下（松气确认）。"""
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
+        initial_seq = self._pressure_seq
         last_log = 0.0
-        while time.time() < deadline:
-            now = time.time()
+        while time.monotonic() < deadline:
+            now = time.monotonic()
             value = self._pressure_value
-            fresh = value is not None and now - self._pressure_time <= 1.0
+            fresh = (value is not None and np.isfinite(value) and value >= 0.0
+                     and 0.0 <= now - self._pressure_time <= 1.0
+                     and self._pressure_seq > initial_seq)
             if fresh and value <= max_pressure:
                 self._node.get_logger().info(
                     f'[{self.name}] 已松气（当前 {value:.0f} kPa ≤ '
@@ -230,15 +234,18 @@ class SoftTouchGripper(GripperBase):
         否则返回 False，调用方不得继续带压运动。
         """
         with self._cmd_lock:
+            self.last_error = ''
             ok = True
             ok &= self._call_gripper(1)  # 正压松气（防止还保持着闭合压力）
             ok &= self._call_gripper(2)  # 启动负压，手指张开
             time.sleep(0.3)
             ok &= self._call_gripper(3)  # 负压松气
             if not ok:
+                self.last_error = '张开命令回执未确认'
                 self._node.get_logger().error(f'[{self.name}] 张开命令失败')
                 return False
             if not self.wait_pressure_released():
+                self.last_error = '正压释放反馈缺失、过期或未达阈值'
                 self._node.get_logger().error(
                     f'[{self.name}] 张开后未确认松气，按失败处理')
                 return False
@@ -248,15 +255,19 @@ class SoftTouchGripper(GripperBase):
     def close(self):
         """正压闭合（手指充气卷曲，保持压力夹住物体）。
 
-        返回 True 表示两条命令均 ack；实际压力是否达标由
-        wait_pressure_ready() 在抓取流程中进一步确认。
+        返回 True 表示两条命令均 ack，且新的实际正压反馈已达标。
         """
         with self._cmd_lock:
+            self.last_error = ''
             ok = True
             ok &= self._call_gripper(3)  # 负压松气（防止还保持着张开负压）
             ok &= self._call_gripper(0)  # 启动正压，保持不松气
             if not ok:
+                self.last_error = '闭合命令回执未确认'
                 self._node.get_logger().error(f'[{self.name}] 闭合命令失败')
+                return False
+            if not self.wait_pressure_ready():
+                self.last_error = '闭合正压反馈缺失、过期或未达设定值'
                 return False
             self._node.get_logger().info(f'[{self.name}] 已闭合（正压保持）')
             return True
@@ -270,14 +281,17 @@ class SoftTouchGripper(GripperBase):
                      if tolerance is None else float(tolerance))
         lower = target - tolerance
         upper = target + tolerance
-        deadline = time.time() + timeout
+        deadline = time.monotonic() + timeout
         hits = 0
         last_log = 0.0
         last_seq = self._pressure_seq
-        while time.time() < deadline:
-            now = time.time()
+        while time.monotonic() < deadline:
+            now = time.monotonic()
             value = self._pressure_value
-            fresh = value is not None and now - self._pressure_time <= 1.0
+            fresh = (value is not None and np.isfinite(value) and value >= 0.0
+                     and 0.0 <= now - self._pressure_time <= 1.0)
+            if not fresh:
+                hits = 0
             if self._pressure_seq != last_seq:
                 last_seq = self._pressure_seq
                 if fresh and lower <= value <= upper:
@@ -303,6 +317,16 @@ class SoftTouchGripper(GripperBase):
             f"[{self.name}] {timeout:.0f}s 内正压未进入 "
             f"{lower:.0f}~{upper:.0f} kPa（当前 {value_text}）")
         return False
+
+    def is_grasping(self) -> bool:
+        """只确认新鲜正压仍处于夹持区间；不把缺失气压当作夹持成功。"""
+        value = self._pressure_value
+        result = bool(value is not None and np.isfinite(value)
+                      and 0.0 <= time.monotonic() - self._pressure_time <= 1.0
+                      and abs(value - self.pressure_limit) <= self.pressure_tolerance)
+        if not result:
+            self.last_error = '夹持正压反馈缺失、过期或未达标'
+        return result
 
     def validate(self) -> bool:
         """检查服务是否在线。"""

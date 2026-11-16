@@ -235,6 +235,21 @@ def patrol_nodes(args):
                           'odom_topic': '/odometry/filtered'}.items())]
 
 
+def polish_nodes(args):
+    if not enabled(args, 'enable_polish'):
+        return []
+    # robot_platform=kybot 只选择这些 KYBOT 入口，不会隐式启用打磨；
+    # 仅 enable_polish=true 时加载 CS66 应用和服务桥接，默认不影响巡检。
+    launch = share('elite_polish_app')/'launch/elite_polish.launch.py'
+    return [
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(str(launch)),
+            launch_arguments={'interactive': 'false'}.items()),
+        Node(package='kybot_brain', executable='polish_bridge',
+             name='elite_polish_bridge', output='screen'),
+    ]
+
+
 def backend_nodes(args, backend, mapping):
     nav_share = share('kybot_nav2')
     if backend == 'slam_toolbox':
@@ -288,6 +303,7 @@ def configure_fastlio(context, mapping):
     if not mapping:
         nodes += nav2_nodes(args['map'], params_file=args.get('nav2_params'))
     nodes += patrol_nodes(args)
+    nodes += polish_nodes(args)
     nodes += rviz_node(args, mapping, 'fastlio')
     return nodes
 
@@ -304,5 +320,6 @@ def configure_2d(context, backend=None, mapping=False):
         nodes += nav2_nodes(args['map'], amcl=backend == 'slam_toolbox',
                             params_file=args.get('nav2_params'))
     nodes += patrol_nodes(args)
+    nodes += polish_nodes(args)
     nodes += rviz_node(args, mapping, backend)
     return nodes

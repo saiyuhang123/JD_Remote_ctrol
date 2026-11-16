@@ -2,12 +2,14 @@
 """LinkerHand O6 灵巧手控制。"""
 
 import json
+import threading
 import time
 import numpy as np
 from sensor_msgs.msg import JointState
 from std_msgs.msg import String
 
 from .base import GripperBase
+from kybot_grasp.motion_confirmation import finite_vector
 
 
 class LinkerHandGripper(GripperBase):
@@ -29,11 +31,22 @@ class LinkerHandGripper(GripperBase):
     HAND_CAGE_POSE = [180.0, 25.0, 180.0, 180.0, 180.0, 180.0]  # 半闭合成笼（不发力）
     HAND_CLOSE_POSE = [0.0, 5.0, 50.0, 50.0, 50.0, 50.0]  # 握拳
 
-    def __init__(self, robot_node, speed: int = 20, torque: int = 30):
+    def __init__(self, robot_node, speed: int = 20, torque: int = 30,
+                 feedback_max_age: float = 1.0, confirm_timeout: float = 8.0,
+                 position_tolerance: float = 10.0):
         self._node = robot_node
         self._speed = speed
         self._torque = torque
         self._last_state_at = 0.0
+        self._last_state = None
+        self._last_state_stamp = 0
+        self._last_state_seq = 0
+        self._state_lock = threading.Lock()
+        self._cmd_lock = threading.RLock()
+        self._feedback_max_age = feedback_max_age
+        self._confirm_timeout = confirm_timeout
+        self._position_tolerance = position_tolerance
+        self.last_error = ''
         self._hand_pub = robot_node.create_publisher(
             JointState, self.HAND_CMD_TOPIC, 10)
         self._setting_pub = robot_node.create_publisher(
@@ -97,27 +110,72 @@ class LinkerHandGripper(GripperBase):
         return True
 
     def open(self):
-        self._publish_positions(self.HAND_OPEN_POSE)
+        return self._publish_positions(self.HAND_OPEN_POSE)
 
     def close_cage(self):
         """半闭合成笼：手指弯成笼子罩住物体但不发力，
         用于两段式闭合的第一段（笼住→抬起→攥紧）。"""
-        self._publish_positions(self.HAND_CAGE_POSE)
+        return self._publish_positions(self.HAND_CAGE_POSE)
 
     def close(self):
-        self._publish_positions(self.HAND_CLOSE_POSE)
+        return self._publish_positions(self.HAND_CLOSE_POSE)
 
     def _publish_positions(self, positions):
-        msg = JointState()
-        msg.position = [float(p) for p in positions]
-        self._hand_pub.publish(msg)
+        with self._cmd_lock:
+            self.last_error = ''
+            if self._node.count_subscribers(self.HAND_CMD_TOPIC) <= 0:
+                self.last_error = '灵巧手命令通道无订阅者'
+                return False
+            with self._state_lock:
+                last_seq = self._last_state_seq
+            msg = JointState()
+            msg.position = [float(p) for p in positions]
+            try:
+                self._hand_pub.publish(msg)
+            except Exception as exc:
+                self.last_error = '灵巧手命令发布失败：' + str(exc)
+                return False
+            deadline = time.monotonic() + self._confirm_timeout
+            last, hits = None, 0
+            while time.monotonic() < deadline:
+                with self._state_lock:
+                    state, seq, at = self._last_state, self._last_state_seq, self._last_state_at
+                if state is None or time.monotonic() - at > self._feedback_max_age:
+                    last, hits = None, 0
+                elif seq != last_seq:
+                    last_seq = seq
+                    at_target = all(abs(a - b) <= self._position_tolerance
+                                    for a, b in zip(state, positions))
+                    stable = last is not None and all(abs(a - b) <= 2.0 for a, b in zip(state, last))
+                    hits = hits + 1 if at_target and stable else 0
+                    if hits >= 3:
+                        return True
+                    last = state
+                time.sleep(0.05)
+            self.last_error = '灵巧手状态缺失、过期或未确认到达目标'
+            return False
 
-    def _on_hand_state(self, _msg):
-        self._last_state_at = time.monotonic()
+    def _on_hand_state(self, msg):
+        state = finite_vector(msg.position, 6)
+        stamp = msg.header.stamp.sec * 1000000000 + msg.header.stamp.nanosec
+        age = (self._node.get_clock().now().nanoseconds - stamp) / 1e9
+        with self._state_lock:
+            if (state is None or any(v < 0.0 or v > 255.0 for v in state)
+                    or stamp <= 0 or not -0.05 <= age <= self._feedback_max_age):
+                self._last_state = None
+                return
+            if stamp <= self._last_state_stamp:
+                return
+            self._last_state = state
+            self._last_state_stamp = stamp
+            self._last_state_at = time.monotonic() - max(0.0, age)
+            self._last_state_seq += 1
 
     def validate(self) -> bool:
         """命令有 SDK 接收且持续收到状态帧，才认为 SDK/CAN 已就绪。"""
-        state_age = time.monotonic() - self._last_state_at
-        return (self._node.count_subscribers(self.HAND_CMD_TOPIC) > 0
+        with self._state_lock:
+            state_age = time.monotonic() - self._last_state_at
+            valid = self._last_state is not None and state_age <= self._feedback_max_age
+        return bool(self._node.count_subscribers(self.HAND_CMD_TOPIC) > 0
                 and self._last_state_at > 0.0
-                and state_age <= 3.0)
+                and valid)

@@ -11,7 +11,7 @@ class FakeRobot:
     def create_publisher(self, *_args):
         return SimpleNamespace(publish=lambda _message: None)
 
-    def create_subscription(self, _type, name, callback, _qos):
+    def create_subscription(self, _type, name, callback, _qos, **_kwargs):
         self.subscriptions[name] = callback
 
     def create_client(self, *_args):
@@ -33,4 +33,5 @@ def test_existing_topics_and_services_remain_registered():
     assert set(robot.subscriptions) == {
         '/target_object_pose', '/qwen/perception_done',
         '/force_torque_sensor_broadcaster/wrench',
+        '/joint_states', '/tcp_pose_broadcaster/pose',
     }

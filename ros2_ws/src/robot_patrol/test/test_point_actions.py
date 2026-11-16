@@ -78,6 +78,9 @@ class FakeClient:
         self.succeed = succeed
         self.calls = 0
 
+    def service_is_ready(self):
+        return True
+
     def wait_for_service(self, timeout_sec):
         return True
 
@@ -90,15 +93,24 @@ class FakeClient:
 class FakeActionNode:
     def __init__(self):
         self.clients = {}
+        self.scripts = []
 
     def create_client(self, _type, name, callback_group=None):
         self.clients[name] = FakeClient()
         return self.clients[name]
 
+    def create_publisher(self, _type, name, _depth):
+        assert name == '/script_sender/script_command'
+        return NS(publish=self.scripts.append)
+
+
+def make_action_client(node, **kwargs):
+    return PointActionClient(node, trigger_type=NS(Request=NS), script_type=NS, **kwargs)
+
 
 def test_action_client_uses_existing_services_and_stows_before_departure():
     node = FakeActionNode()
-    client = PointActionClient(node)
+    client = make_action_client(node)
     result = client.run('grasp', NS())
     assert result.success
     client.depart()

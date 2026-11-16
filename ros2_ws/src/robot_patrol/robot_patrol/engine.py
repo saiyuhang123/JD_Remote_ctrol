@@ -437,6 +437,10 @@ class PatrolEngine:
                                  completed_loops=completed_loops,
                                  completed_steps=completed_steps)
                 if self.loop_count != 0 and completed_loops >= self.loop_count:
+                    if self.inspection_depart_cb:
+                        self.inspection_depart_cb(flags=self.flags)
+                    if self.flags.cancel_requested:
+                        return self._canceled(completed_loops, completed_steps)
                     self._set_status(state=STATE_SUCCEEDED, active=False,
                                      message=f"完成 {completed_loops} {'趟' if self.snapshot.recorded_plan.get('traversal') == 'SHUTTLE' else '圈'}")
                     finished_successfully = True
