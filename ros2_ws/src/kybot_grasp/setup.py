@@ -27,6 +27,7 @@ setup(
             'yolo_grasp_perception = kybot_grasp.yolo_grasp_perception:main',
             'handeye_aruco = kybot_grasp.handeye_aruco:main',
             'handeye_export = kybot_grasp.handeye_export:main',
+            'joint_jog_gui = kybot_grasp.joint_jog_gui:main',
         ],
     },
 )
