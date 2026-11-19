@@ -204,12 +204,12 @@ bool PrimaryPort::parserMessageBody(int type, int package_len) {
                                 ec = error;
                                 read_len = n;
                             });
-    if (io_context_.stopped()) {
-        io_context_.restart();
+    if (!waitForSocketOperation()) {
+        ELITE_LOG_ERROR("Primary port receive package body timeout (received %d of %d bytes)", read_len, body_len);
+        return false;
     }
-    io_context_.run_for(500ms);
     if (ec) {
-        ELITE_LOG_ERROR("Primary port receive package body had expection: %s", boost::system::system_error(ec).what());
+        ELITE_LOG_ERROR("Primary port receive package body failed: %s", ec.message().c_str());
         return false;
     }
     if (read_len != body_len) {
@@ -217,14 +217,6 @@ bool PrimaryPort::parserMessageBody(int type, int package_len) {
         return false;
     }
 
-    // If the asynchronous operation completed successfully then the io_context
-    // would have been stopped due to running out of work. If it was not
-    // stopped, then the io_context::run_for call must have timed out.
-    if (!io_context_.stopped()) {
-        ELITE_LOG_ERROR("Primary port receive package body timeout");
-        io_context_.stop();
-        return false;
-    }
     // If RobotState message parser others don't do anything.
     if (type == ROBOT_STATE_MSG_TYPE) {
         uint32_t sub_len = 0;
@@ -254,15 +246,18 @@ bool PrimaryPort::parserMessageBody(int type, int package_len) {
 bool PrimaryPort::socketReconnect(const std::string& ip, int port, bool is_last_connect_success) {
     // Disconnect and reconnect
     std::lock_guard<std::mutex> lock(socket_mutex_);
+    if (!socket_async_thread_alive_.load()) {
+        return false;
+    }
     socketDisconnect();
     return socketConnect(ip, port, is_last_connect_success);
 }
 
 void PrimaryPort::socketAsyncLoop(const std::string& ip, int port) {
     bool is_last_connect_success = true;
-    while (socket_async_thread_alive_) {
+    while (socket_async_thread_alive_.load()) {
         try {
-            if (!parserMessage()) {
+            if (!parserMessage() && socket_async_thread_alive_.load()) {
                 auto now = std::chrono::system_clock::now();
                 auto duration = now.time_since_epoch();
                 auto timestamp = std::chrono::duration_cast<std::chrono::milliseconds>(duration).count();
@@ -293,27 +288,18 @@ bool PrimaryPort::socketConnect(const std::string& ip, int port, bool is_last_co
         boost::asio::ip::tcp::endpoint endpoint(boost::asio::ip::make_address(ip), port);
         boost::system::error_code connect_ec;
         socket_ptr_->async_connect(endpoint, [&](const boost::system::error_code& ec) { connect_ec = ec; });
-        if (io_context_.stopped()) {
-            io_context_.restart();
-        }
-        io_context_.run_for(500ms);
-        if (connect_ec) {
+        if (!waitForSocketOperation()) {
             socket_ptr_.reset();
-            if (is_last_connect_success) {
-                ELITE_LOG_ERROR("Connect to robot primary port fail: %s", boost::system::system_error(connect_ec).what());
-            }
-            return false;
-        }
-        // If the asynchronous operation completed successfully then the io_context
-        // would have been stopped due to running out of work. If it was not
-        // stopped, then the io_context::run_for call must have timed out.
-        if (!io_context_.stopped()) {
             if (is_last_connect_success) {
                 ELITE_LOG_ERROR("Connect to robot primary port fail: timeout");
             }
-            socketDisconnect();
+            return false;
+        }
+        if (connect_ec) {
             socket_ptr_.reset();
-            io_context_.stop();
+            if (is_last_connect_success) {
+                ELITE_LOG_ERROR("Connect to robot primary port fail: %s", connect_ec.message().c_str());
+            }
             return false;
         }
 
@@ -326,19 +312,28 @@ bool PrimaryPort::socketConnect(const std::string& ip, int port, bool is_last_co
 
 void PrimaryPort::socketDisconnect() {
     if (socket_ptr_ && socket_ptr_->is_open()) {
-        try {
-            boost::system::error_code ignore_ec;
-            socket_ptr_->cancel(ignore_ec);
-            socket_ptr_->shutdown(boost::asio::ip::tcp::socket::shutdown_both, ignore_ec);
-            socket_ptr_->close(ignore_ec);
-            if (io_context_.stopped()) {
-                io_context_.restart();
-            }
-            io_context_.run_for(500ms);
-        } catch (const std::exception& e) {
-            ELITE_LOG_WARN("Primary port socket disconnect throw exception:%s", e.what());
-        }
+        boost::system::error_code ignore_ec;
+        socket_ptr_->shutdown(boost::asio::ip::tcp::socket::shutdown_both, ignore_ec);
+        socket_ptr_->close(ignore_ec);
     }
+    if (io_context_.stopped()) {
+        io_context_.restart();
+    }
+    // Closing cancels pending socket operations. Run their completion handlers
+    // before returning to a caller whose handler holds references to local state.
+    io_context_.run();
+}
+
+bool PrimaryPort::waitForSocketOperation() {
+    if (io_context_.stopped()) {
+        io_context_.restart();
+    }
+    io_context_.run_for(500ms);
+    if (io_context_.stopped()) {
+        return true;
+    }
+    socketDisconnect();
+    return false;
 }
 
 std::string PrimaryPort::getLocalIP() {

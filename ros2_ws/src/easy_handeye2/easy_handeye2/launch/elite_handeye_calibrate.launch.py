@@ -1,6 +1,9 @@
 """
 Elite CS66 机器人 + Percipio 相机(camport_ros2) + ArUco 手眼标定 (Eye-in-Hand)
 
+加载工作区后，可以用下面的入口一键启动驱动、相机、ArUco 和 rqt。
+    ros2 launch kybot_grasp handeye.launch.py
+
 坐标系说明（重要）：
   本仓库用 start_robot.launch.py 起机械臂时，tf_prefix = cs_type + "_" = "cs66_"，
   所以 URDF 里的坐标系是 cs66_base_link / cs66_tool0（不是 base / tool0）。
@@ -13,9 +16,11 @@ Elite CS66 机器人 + Percipio 相机(camport_ros2) + ArUco 手眼标定 (Eye-i
     ros2 launch my_elite_robot_cell_control start_robot.launch.py \
         robot_ip:=192.168.1.212 cs_type:=cs66 launch_rviz:=true
 
-  终端2: 相机（分辨率必须与实际抓取时一致，标定结果绑定该组内参）
+  终端2启动标定相机。RGB 分辨率需与抓取时一致，标定时只采 RGB，以减轻百兆链路负载。
     ros2 launch percipio_camera percipio_camera.launch.py \
-        color_resolution:=1280x960 depth_resolution:=1280x960
+        color_resolution:=1280x960 depth_enable:=false depth_registration_enable:=false \
+        point_cloud_enable:=false color_point_cloud_enable:=false \
+        frame_rate_control:=true frame_rate:=3.0
 
   终端3: ArUco 检测 + TF（需要图形界面，SSH 时加 DISPLAY=:0）
     ros2 run kybot_grasp handeye_aruco --ros-args -p marker_size:=0.123

@@ -10,6 +10,7 @@
 #include "PrimaryPackage.hpp"
 #include "RobotException.hpp"
 
+#include <atomic>
 #include <boost/asio.hpp>
 #include <functional>
 #include <memory>
@@ -45,7 +46,7 @@ class PrimaryPort {
     std::unordered_map<int, std::shared_ptr<PrimaryPackage>> parser_sub_msg_;
     std::unique_ptr<std::thread> socket_async_thread_;
     std::mutex mutex_;
-    bool socket_async_thread_alive_;
+    std::atomic<bool> socket_async_thread_alive_{false};
 
     /**
      * @brief The background thread.
@@ -83,6 +84,8 @@ class PrimaryPort {
      *
      */
     void socketDisconnect();
+
+    bool waitForSocketOperation();
 
     bool socketReconnect(const std::string& ip, int port, bool is_last_connect_success);
 

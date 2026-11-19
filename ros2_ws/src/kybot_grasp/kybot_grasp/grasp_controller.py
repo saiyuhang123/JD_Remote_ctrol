@@ -117,12 +117,6 @@ HANG_PALM_BELOW = 0.0      # 掌心在目标点下方偏移（米，侧抓时一
 HANG_DETACH_PULL = 0.05    # 摘取下拉（米）
 HANG_RESHOOT_DIST = 0.30   # 悬挂模式补拍距离（米，沿光轴近拍，当前未启用）
 
-# 灵巧手备用观察位姿：预备位姿等待 OBSERVE_WAIT 秒仍检测不到目标时，
-# 转到该观察位姿寻找，检测到目标即停并在该位姿继续抓取。
-# 二指/柔触不使用该位姿，只使用各自的地面观察位姿。
-OBSERVE_POSES = [
-    [-0.038397, 0.308923, -1.619919, -1.680604, 1.712094, 1.504874],
-]
 # 二指夹爪唯一观察/拍照位姿（车前地面瓶子，2026-08-05 实测标定）。
 TWO_FINGER_GROUND_OBSERVE_POSES = [
     [-0.041888, -1.021018, -1.664225, -1.188569, 1.586504, 0.022689],
@@ -146,9 +140,6 @@ HOME_JOINTS_SOFT_TOUCH = [-0.038, 0.344, -2.702, -1.083, 1.642, 1.470]
 HOME2_JOINTS = [-0.0384, 0.3438, -2.7018, -1.5062, 1.6424, 1.4696]
 # 柔触三指专用 Home2 位（抓取/识别失败后的归位；其他夹爪仍用上面的 HOME2_JOINTS 不变）
 HOME2_JOINTS_SOFT_TOUCH = [-0.038, 0.344, -2.702, -1.083, 1.642, 1.470]
-# 灵巧手抓取预备位姿（也是灵巧手第一个观察位姿）。
-# 二指/柔触不使用该位姿，而是直接使用各自的地面观察位姿。
-READY_JOINTS = [-0.0384, 0.4503, -2.702, -0.525, 1.6424, 1.634]
 SHOULDER_Z = 0.1625
 ARM_REACH = 0.92
 
@@ -761,11 +752,7 @@ class YoloGrasp:
         return list(self.workflow.observation_poses[0])
 
     def _search_observe_poses(self, backend='yolo'):
-        """灵巧手: 预备位姿检测不到时依次转备用观察位姿。
-
-        二指/柔触各自只有一个地面观察位姿，且 grasp() 已直接
-        到达对应位姿，所以这里不再移动。
-        """
+        """初始观察位姿检测不到目标时，依次尝试配置的备用观察位姿。"""
         if not self.workflow.alternate_observation_poses:
             print("   [观察] 当前流程仅使用初始观察位姿，无其他备用观察位姿")
             return
@@ -802,7 +789,7 @@ class YoloGrasp:
         return ok, message
 
     def _run_grasp(self, release_after=True):
-        """执行一次抓取流程：先到预备位姿（相机视野最佳）→ 开启按需识别
+        """执行一次抓取流程：先到当前夹爪的观察位姿 → 开启按需识别
         → 锁存目标后关闭识别 → 抓取；
         release_after=True 时抓取成功归位（Home2）后自动松开机械手（单机调试用）；
         release_after=False（/yolo_grasp/grasp_hold）时，二指抓取成功后直接去
@@ -815,10 +802,7 @@ class YoloGrasp:
 
         # 0. 先到当前夹爪的观察位姿
         observe_pose = self._observe_pose()
-        if self.gripper.name in ('two_finger', 'soft_touch'):
-            print("0. movej 到地面拍照观察位姿...")
-        else:
-            print("0. movej 到抓取预备位姿...")
+        print(f"0. movej 到 {self.workflow.observation_label}...")
         self.send_movej(observe_pose)
         if not self.wait_motion_done(**self._motion_target):
             print("   !! 到观察位姿超时，放弃")
@@ -836,8 +820,7 @@ class YoloGrasp:
         if not self._set_perception(True):
             return False, "感知节点未响应（识别未开启，放弃）"
         try:
-            # 2. 当前观察位姿等检测；灵巧手检测不到再遍历备用观察位姿。
-            #    二指/柔触只有地面拍照位姿，检测不到则直接失败。
+            # 2. 在当前观察位姿等待检测，在配置了备用位姿时继续搜索。
             #    哪个位姿检测到就在哪个位姿继续抓取。
             #    大模型模式必须等模型返回结果后再移动/超时/回位，
             #    YOLO 保持原来的短等待。
@@ -878,15 +861,17 @@ class YoloGrasp:
 
         # 抓取成功且已归位后，按调用方式决定是否松开机械手
         if ok and release_after:
-            print("   [归位] 抓取成功，松开机械手...")
+            print("   [归位] 已归位，松开机械手...")
             open_result = self.gripper.open()
             if open_result is not True:
                 print("   !! 归位后松开机械手失败，物体可能仍被夹持")
                 return False, "归位后松开机械手失败"
         elif ok:
             self.run_state.advance(GraspPhase.HOLDING)
-            print("   [归位] 抓取成功，保持夹持（等待 place 放下）")
+            print("   [归位] 已归位，保持闭合（等待 place 放下）")
 
+        if ok and not self.workflow.require_grasp_confirmation:
+            msg = "闭合、退回和归位已完成（夹持结果未知）"
         return ok, msg
 
     def _grasp_impl(self):
@@ -1163,10 +1148,9 @@ class YoloGrasp:
             self._suppress_auto_home = True
             return False, "夹爪闭合、压力或卸力运动未确认，已保持当前位姿"
 
-        # 5'. 空夹检测：闭合停稳后开口度≈全闭 = 没夹到，退回放弃
-        #     反馈未知也按失败处理，不带着未确认的物体继续搬运。
-        if self.gripper.is_grasping() is not True:
-            print("   !! 空夹（开口度≈全闭，未夹到物体），退回预抓取点")
+        # 5'. 根据当前夹爪的夹持反馈确认抓取结果。
+        if self.workflow.require_grasp_confirmation and gripper.is_grasping() is not True:
+            print("   !! 夹持结果未确认，退回预抓取点")
             if joint_space:
                 self.move_keep_orientation(pre_flange, a=0.5, v=0.12,
                                            joint_space=True, rot=grasp_rot)
@@ -1261,7 +1245,7 @@ class YoloGrasp:
             print("   !! 夹爪闭合失败")
             return False, "夹爪闭合失败"
         time.sleep(gripper.close_delay)
-        if gripper.is_grasping() is not True:
+        if self.workflow.require_grasp_confirmation and gripper.is_grasping() is not True:
             return False, "未确认夹住物体（空夹或反馈无效）"
 
         # 4. 摘取：movel 下拉拽断果柄（已注释：不需要下拉动作）

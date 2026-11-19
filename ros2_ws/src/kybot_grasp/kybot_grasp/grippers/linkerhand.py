@@ -29,9 +29,11 @@ class LinkerHandGripper(GripperBase):
     # 关节顺序: [大拇指弯曲, 大拇指横摆, 食指, 中指, 无名指, 小拇指]
     HAND_OPEN_POSE = [255.0] * 6                    # 五指张开
     HAND_CAGE_POSE = [180.0, 25.0, 180.0, 180.0, 180.0, 180.0]  # 半闭合成笼（不发力）
-    HAND_CLOSE_POSE = [0.0, 5.0, 50.0, 50.0, 50.0, 50.0]  # 握拳
+    # 食指和中指采用本机右手空载闭合后停稳的位置。
+    HAND_CLOSE_POSE = [0.0, 5.0, 79.0, 67.0, 50.0, 50.0]
+    CLOSE_POSITION_TOLERANCE = 100.0
 
-    def __init__(self, robot_node, speed: int = 20, torque: int = 30,
+    def __init__(self, robot_node, speed: int = 40, torque: int = 30,
                  feedback_max_age: float = 1.0, confirm_timeout: float = 8.0,
                  position_tolerance: float = 10.0):
         self._node = robot_node
@@ -110,17 +112,17 @@ class LinkerHandGripper(GripperBase):
         return True
 
     def open(self):
-        return self._publish_positions(self.HAND_OPEN_POSE)
+        return self._publish_positions(self.HAND_OPEN_POSE, self._position_tolerance)
 
     def close_cage(self):
         """半闭合成笼：手指弯成笼子罩住物体但不发力，
         用于两段式闭合的第一段（笼住→抬起→攥紧）。"""
-        return self._publish_positions(self.HAND_CAGE_POSE)
+        return self._publish_positions(self.HAND_CAGE_POSE, self._position_tolerance)
 
     def close(self):
-        return self._publish_positions(self.HAND_CLOSE_POSE)
+        return self._publish_positions(self.HAND_CLOSE_POSE, self.CLOSE_POSITION_TOLERANCE)
 
-    def _publish_positions(self, positions):
+    def _publish_positions(self, positions, position_tolerance):
         with self._cmd_lock:
             self.last_error = ''
             if self._node.count_subscribers(self.HAND_CMD_TOPIC) <= 0:
@@ -144,7 +146,7 @@ class LinkerHandGripper(GripperBase):
                     last, hits = None, 0
                 elif seq != last_seq:
                     last_seq = seq
-                    at_target = all(abs(a - b) <= self._position_tolerance
+                    at_target = all(abs(a - b) <= position_tolerance
                                     for a, b in zip(state, positions))
                     stable = last is not None and all(abs(a - b) <= 2.0 for a, b in zip(state, last))
                     hits = hits + 1 if at_target and stable else 0
@@ -152,7 +154,11 @@ class LinkerHandGripper(GripperBase):
                         return True
                     last = state
                 time.sleep(0.05)
-            self.last_error = '灵巧手状态缺失、过期或未确认到达目标'
+            if last is None:
+                self.last_error = '灵巧手命令后未收到有效的新关节反馈'
+            else:
+                self.last_error = (f'灵巧手到位或停稳超时（目标 {list(positions)}，'
+                                   f'最后反馈 {list(last)}，容差 ±{position_tolerance:g}）')
             return False
 
     def _on_hand_state(self, msg):

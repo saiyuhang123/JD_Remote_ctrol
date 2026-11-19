@@ -14,6 +14,7 @@
   <buildtool_depend>ament_cmake</buildtool_depend>
 
   <depend>rclcpp</depend>
+  <depend>elite_cs_series_sdk</depend>
   
   <depend>eigen</depend>
   <depend>yaml-cpp</depend>

@@ -19,7 +19,7 @@ find_package(tf2_geometry_msgs REQUIRED)
 find_package(controller_manager REQUIRED)
 find_package(controller_manager_msgs REQUIRED)
 find_package(backward_ros REQUIRED)
-find_package(elite-cs-series-sdk 1.2.0 REQUIRED)
+find_package(elite_cs_series_sdk REQUIRED)
 find_package(rclcpp_action REQUIRED)
 find_package(control_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
@@ -47,7 +47,7 @@ set(
 add_library(dashboard_client_component SHARED src/dashboard_client.cpp)
 target_link_libraries(
   dashboard_client_component
-  elite-cs-series-sdk
+  elite_cs_series_sdk::shared
 )
 target_include_directories(
   dashboard_client_component
@@ -73,7 +73,7 @@ install(
 add_library(script_node_component SHARED src/script_node.cpp)
 target_link_libraries(
   script_node_component
-  elite-cs-series-sdk
+  elite_cs_series_sdk::shared
 )
 target_include_directories(
   script_node_component
@@ -104,7 +104,7 @@ target_link_libraries(
   eli_components_loader
   script_node_component
   dashboard_client_component
-  elite-cs-series-sdk
+  elite_cs_series_sdk::shared
 )
 target_include_directories(
   eli_components_loader
@@ -125,7 +125,7 @@ add_library(
 )
 target_link_libraries(
   eli_cs_hardware_interface_plugin
-  elite-cs-series-sdk
+  elite_cs_series_sdk::shared
 )
 target_include_directories(
   eli_cs_hardware_interface_plugin
@@ -233,6 +233,7 @@ ament_export_libraries(
   eli_cs_hardware_interface_plugin
 )
 ament_export_dependencies(
+  elite_cs_series_sdk
   hardware_interface
   pluginlib
   rclcpp

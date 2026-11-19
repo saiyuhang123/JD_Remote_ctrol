@@ -50,19 +50,16 @@ class WorkflowPolicy:
     pressure_confirmation: bool = False
     force_relief: bool = True
     hold_at_place: bool = False
-
-    @property
-    def observation_label(self):
-        return '抓取预备位姿' if self.alternate_observation_poses else '地面拍照观察位姿'
+    observation_label: str = '地面拍照观察位姿'
+    require_grasp_confirmation: bool = True
 
 
 HOME_JOINTS = (0.0, -1.57, 0.0, -1.57, 0.0, 0.0)
 HOME2_JOINTS = (-0.0384, 0.3438, -2.7018, -1.5062, 1.6424, 1.4696)
-SOFT_HOME_JOINTS = (-0.038, 0.344, -2.702, -1.083, 1.642, 1.470)
-READY_JOINTS = (-0.0384, 0.4503, -2.702, -0.525, 1.6424, 1.634)
-LINKERHAND_OBSERVE_POSES = (
-    (-0.038397, 0.308923, -1.619919, -1.680604, 1.712094, 1.504874),
+LINKERHAND_HOME2_JOINTS = (
+    0.03748942, -0.87674848, -2.49130630, -0.28187875, 1.62649603, 1.50390551,
 )
+SOFT_HOME_JOINTS = (-0.038, 0.344, -2.702, -1.083, 1.642, 1.470)
 TWO_FINGER_OBSERVE_POSES = (
     (-0.041888, -1.021018, -1.664225, -1.188569, 1.586504, 0.022689),
 )
@@ -72,11 +69,12 @@ SOFT_TOUCH_OBSERVE_POSES = (
 
 WORKFLOWS = {
     'linkerhand': WorkflowPolicy(
-        name='linkerhand', observation_poses=(READY_JOINTS,),
-        alternate_observation_poses=LINKERHAND_OBSERVE_POSES,
-        home_joints=HOME_JOINTS, home2_joints=HOME2_JOINTS,
+        name='linkerhand', observation_poses=(LINKERHAND_HOME2_JOINTS,),
+        alternate_observation_poses=(),
+        home_joints=HOME_JOINTS, home2_joints=LINKERHAND_HOME2_JOINTS,
         joint_space_motion=False, force_dive_total=0.15,
-        lift_before_close=0.003, force_relief=False),
+        lift_before_close=0.003, force_relief=False,
+        observation_label='Home2 观察位姿', require_grasp_confirmation=False),
     'two_finger': WorkflowPolicy(
         name='two_finger', observation_poses=TWO_FINGER_OBSERVE_POSES,
         alternate_observation_poses=(), home_joints=HOME_JOINTS,

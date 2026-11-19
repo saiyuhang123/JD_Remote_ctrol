@@ -250,24 +250,44 @@ class MotionReliabilityTests(unittest.TestCase):
         self.assertIs(gripper.close(), False)
         self.assertIs(gripper.is_grasping(), False)
 
-    def test_linkerhand_new_target_frames_confirm_open(self):
+    def test_linkerhand_stable_feedback_confirms_calibrated_poses(self):
         cls, node = self.gripper('linkerhand.py', 'LinkerHandGripper')
         cls._publish_positions.__globals__.update(JointState=SimpleNamespace, String=SimpleNamespace)
-        node.create_publisher = lambda *_args: SimpleNamespace(publish=lambda _msg: None)
+        goals = []
+        node.create_publisher = lambda *_args: SimpleNamespace(
+            publish=lambda msg: goals.append(tuple(msg.position)))
         node.create_subscription = lambda *_args: None
         node.count_subscribers = lambda *_args: 1
         node.get_clock = lambda: SimpleNamespace(now=lambda: SimpleNamespace(
             nanoseconds=int(self.clock.now * 1e9)))
         gripper = cls(node, confirm_timeout=1.0)
 
-        def feedback():
+        def feedback(positions):
             stamp = SimpleNamespace(sec=int(self.clock.now),
                                     nanosec=int((self.clock.now % 1) * 1e9))
             gripper._on_hand_state(SimpleNamespace(
-                position=[255.0] * 6, header=SimpleNamespace(stamp=stamp)))
+                position=positions, header=SimpleNamespace(stamp=stamp)))
 
-        self.clock.on_sleep = feedback
+        self.clock.on_sleep = lambda: feedback([254.0] * 6)
         self.assertIs(gripper.open(), True)
+        self.assertEqual(goals[-1], (255.0,) * 6)
+
+        self.clock.on_sleep = lambda: feedback([7.0, 4.0, 79.0, 67.0, 50.0, 50.0])
+        self.assertIs(gripper.close(), True)
+        self.assertEqual(goals[-1], (0.0, 5.0, 79.0, 67.0, 50.0, 50.0))
+
+        self.clock.on_sleep = lambda: feedback([7.0, 4.0, 179.0, 67.0, 50.0, 50.0])
+        self.assertIs(gripper.close(), True)
+
+        wrong_pose = [7.0, 4.0, 180.0, 67.0, 50.0, 50.0]
+        self.clock.on_sleep = lambda: feedback(wrong_pose)
+        self.assertIs(gripper.close(), False)
+        self.assertIn(f'最后反馈 {wrong_pose}', gripper.last_error)
+        self.assertIn('容差 ±100', gripper.last_error)
+
+        self.clock.on_sleep = lambda: feedback([244.0, 254.0, 254.0, 254.0, 254.0, 254.0])
+        self.assertIs(gripper.open(), False)
+        self.assertIn('容差 ±10', gripper.last_error)
 
 
 if __name__ == '__main__':

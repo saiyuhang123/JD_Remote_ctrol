@@ -27,6 +27,7 @@
   <depend>eli_dashboard_interface</depend>
   <depend>eli_common_interface</depend>
   <depend>eli_cs_robot_description</depend>
+  <depend>elite_cs_series_sdk</depend>
   <depend>sensor_msgs</depend>
   <depend>control_msgs</depend>
   <depend>trajectory_msgs</depend>
