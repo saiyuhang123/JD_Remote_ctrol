@@ -27,6 +27,7 @@ def generate_launch_description():
                        'auto_probe': LaunchConfiguration('auto_probe'),
                        'target_class': LaunchConfiguration('target_class'),
                        'end_effector': LaunchConfiguration('end_effector'),
+                       'perception_mode': LaunchConfiguration('perception_mode'),
                    }])
     polishing = IfCondition(PythonExpression([
         "'", LaunchConfiguration('end_effector'), "' == 'polish'"]))
@@ -44,5 +45,7 @@ def generate_launch_description():
         DeclareLaunchArgument('target_class', default_value='apple'),
         DeclareLaunchArgument('end_effector', default_value='auto', choices=[
             'auto', 'linkerhand', 'two_finger', 'soft_touch', 'polish']),
+        DeclareLaunchArgument('perception_mode', default_value='auto', choices=['auto', 'rgbd'],
+                              description='rgbd 使用灵巧手的 YOLO 深度定位。auto 按夹爪选择。'),
         robot, camera, manager, polish_app, polish_bridge,
     ])

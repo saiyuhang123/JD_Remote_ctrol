@@ -10,17 +10,18 @@ def test_three_workflows_keep_their_distinct_policies():
     two_finger = workflow_for('two_finger')
     soft_touch = workflow_for('soft_touch')
     assert linkerhand.observation_poses == (linkerhand.home2_joints,)
+    assert two_finger.home2_joints == linkerhand.home2_joints
+    assert two_finger.observation_poses == (two_finger.home2_joints,)
     assert not linkerhand.alternate_observation_poses
     assert not two_finger.alternate_observation_poses
     assert not soft_touch.alternate_observation_poses
     assert not linkerhand.joint_space_motion
     assert two_finger.joint_space_motion
     assert soft_touch.joint_space_motion
+    assert two_finger.side_approach
     assert not linkerhand.require_grasp_confirmation
     assert two_finger.require_grasp_confirmation
     assert soft_touch.require_grasp_confirmation
-    assert two_finger.hold_at_place
-    assert not linkerhand.hold_at_place
     assert soft_touch.top_down_reshoot
     assert soft_touch.pressure_confirmation
     assert soft_touch.force_dive_total > two_finger.force_dive_total

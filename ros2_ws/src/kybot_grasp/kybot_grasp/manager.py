@@ -20,6 +20,7 @@ class GripperManager(Node):
         self.declare_parameter('auto_probe', True)
         self.declare_parameter('target_class', 'apple')
         self.declare_parameter('end_effector', 'auto')
+        self.declare_parameter('perception_mode', 'auto')
         self.selected = ''
         self.message = '等待夹爪自动检测'
         self.busy = False
@@ -166,9 +167,10 @@ class GripperManager(Node):
                 return
             name = self.selected
             target = str(self.get_parameter('target_class').value)
+            rgbd = self.get_parameter('perception_mode').value == 'rgbd'
+            perception_mode = 'linkerhand' if rgbd or name == 'linkerhand' else 'two_finger'
         self.start_process('perception', ['ros2', 'run', 'kybot_grasp', 'yolo_grasp_perception',
-                                          '--target-class', target, '--mode',
-                                          'linkerhand' if name == 'linkerhand' else 'two_finger'])
+                                          '--target-class', target, '--mode', perception_mode])
         self.start_process('grasp_main', ['ros2', 'run', 'kybot_grasp', 'yolo_grasp',
                                           '--gripper', name, '--target-class', target, '--headless'])
         self.task_processes = [self.processes['perception'], self.processes['grasp_main']]

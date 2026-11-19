@@ -1,3 +1,6 @@
+from types import SimpleNamespace
+
+import pytest
 import rclpy
 from rclpy.parameter import Parameter
 
@@ -64,4 +67,31 @@ def test_no_gripper_response_does_not_start_tasks(monkeypatch):
     finally:
         if manager is not None:
             manager.destroy_node()
+        rclpy.shutdown()
+
+
+@pytest.mark.parametrize(('perception_mode', 'node_mode'), [
+    ('rgbd', 'linkerhand'),
+    ('auto', 'two_finger'),
+])
+def test_two_finger_can_choose_rgbd_perception(monkeypatch, perception_mode, node_mode):
+    rclpy.init()
+    manager = manager_module.GripperManager(parameter_overrides=[
+        Parameter('auto_probe', value=False),
+        Parameter('perception_mode', value=perception_mode),
+    ])
+    commands = {}
+
+    def record_process(key, command):
+        commands[key] = command
+        manager.processes[key] = SimpleNamespace(poll=lambda: 0)
+
+    try:
+        manager.selected = 'two_finger'
+        monkeypatch.setattr(manager, 'start_process', record_process)
+        manager.start_tasks()
+        assert commands['perception'][-4:] == ['--target-class', 'apple', '--mode', node_mode]
+        assert commands['grasp_main'][-5:] == ['--gripper', 'two_finger', '--target-class', 'apple', '--headless']
+    finally:
+        manager.destroy_node()
         rclpy.shutdown()

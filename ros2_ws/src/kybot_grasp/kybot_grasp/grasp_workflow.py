@@ -49,38 +49,34 @@ class WorkflowPolicy:
     top_down_reshoot: bool = False
     pressure_confirmation: bool = False
     force_relief: bool = True
-    hold_at_place: bool = False
     observation_label: str = '地面拍照观察位姿'
     require_grasp_confirmation: bool = True
+    side_approach: bool = False
 
 
 HOME_JOINTS = (0.0, -1.57, 0.0, -1.57, 0.0, 0.0)
-HOME2_JOINTS = (-0.0384, 0.3438, -2.7018, -1.5062, 1.6424, 1.4696)
-LINKERHAND_HOME2_JOINTS = (
+HOME2_JOINTS = (
     0.03748942, -0.87674848, -2.49130630, -0.28187875, 1.62649603, 1.50390551,
 )
 SOFT_HOME_JOINTS = (-0.038, 0.344, -2.702, -1.083, 1.642, 1.470)
-TWO_FINGER_OBSERVE_POSES = (
-    (-0.041888, -1.021018, -1.664225, -1.188569, 1.586504, 0.022689),
-)
 SOFT_TOUCH_OBSERVE_POSES = (
     (-0.039706240, -0.408145246, -1.967893638, -1.284195810, 1.633383834, 1.624430295),
 )
 
 WORKFLOWS = {
     'linkerhand': WorkflowPolicy(
-        name='linkerhand', observation_poses=(LINKERHAND_HOME2_JOINTS,),
+        name='linkerhand', observation_poses=(HOME2_JOINTS,),
         alternate_observation_poses=(),
-        home_joints=HOME_JOINTS, home2_joints=LINKERHAND_HOME2_JOINTS,
+        home_joints=HOME_JOINTS, home2_joints=HOME2_JOINTS,
         joint_space_motion=False, force_dive_total=0.15,
         lift_before_close=0.003, force_relief=False,
         observation_label='Home2 观察位姿', require_grasp_confirmation=False),
     'two_finger': WorkflowPolicy(
-        name='two_finger', observation_poses=TWO_FINGER_OBSERVE_POSES,
+        name='two_finger', observation_poses=(HOME2_JOINTS,),
         alternate_observation_poses=(), home_joints=HOME_JOINTS,
         home2_joints=HOME2_JOINTS, joint_space_motion=True,
         force_dive_total=0.15, lift_before_close=0.006,
-        hold_at_place=True),
+        observation_label='Home2 观察位姿', side_approach=True),
     'soft_touch': WorkflowPolicy(
         name='soft_touch', observation_poses=SOFT_TOUCH_OBSERVE_POSES,
         alternate_observation_poses=(), home_joints=SOFT_HOME_JOINTS,

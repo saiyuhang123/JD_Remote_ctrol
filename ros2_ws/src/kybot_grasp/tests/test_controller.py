@@ -1,7 +1,9 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
+from kybot_grasp import grasp_controller
 from kybot_grasp.grasp_controller import YoloGrasp
 from kybot_grasp.grasp_workflow import GraspPhase
 
@@ -21,11 +23,26 @@ def test_controller_accepts_business_inputs_without_ros_callbacks():
         controller.workflow.observation_poses[0])
 
 
-def test_grasp_hold_keeps_holding_state():
+def test_two_finger_grasp_hold_returns_home2_with_a_taught_place():
     controller = make_controller()
-    controller._run_grasp = lambda release_after: (True, '抓取完成')
+    controller.place_joints = (0.5,) * 6
+    moves = []
+
+    def detect_target(_timeout):
+        controller.update_target([0.7, 0.0, 0.25], [0.0, 0.0, 0.0, 1.0])
+        return True
+
+    controller._get_backend = lambda: 'yolo'
+    controller._set_perception = lambda _enabled: True
+    controller._wait_target = detect_target
+    controller._grasp_impl = lambda: (True, '抓取完成')
+    controller.send_movej = lambda goal: moves.append(tuple(goal))
+    controller.wait_motion_done = lambda **_kwargs: True
+    controller.spin = lambda *_args: None
+
     assert controller.grasp(release_after=False) == (True, '抓取完成')
     assert controller.run_state.phase == GraspPhase.HOLDING
+    assert moves == [controller.workflow.home2_joints] * 2
 
 
 def test_failed_grasp_records_failure():
@@ -34,3 +51,41 @@ def test_failed_grasp_records_failure():
     assert controller.grasp() == (False, '无目标')
     assert controller.run_state.phase == GraspPhase.FAILED
     assert controller.run_state.message == '无目标'
+
+
+@pytest.mark.parametrize('guard_status', ['done', 'triggered'])
+def test_two_finger_approaches_along_positive_x(monkeypatch, guard_status):
+    controller = make_controller('two_finger')
+    controller.robot = SimpleNamespace(get_joint_positions=lambda: controller.workflow.home2_joints)
+    moves, close_at = [], []
+
+    def close():
+        close_at.append(len(moves))
+        return True
+
+    controller.gripper = SimpleNamespace(
+        name='two_finger', grasp_offset_world=np.zeros(3), tool_length=0.12,
+        open=lambda: True, close=close, close_delay=0, is_grasping=lambda: True)
+    controller.spin = lambda *_args: None
+    controller.send_movej = lambda joints, **_kwargs: moves.append(joints)
+    controller.wait_motion_done = lambda **_kwargs: True
+    controller._force_baseline = lambda: np.zeros(3)
+    controller.wait_motion_done_force_guarded = lambda *_args, **_kwargs: guard_status
+    controller.update_target([0.791, -0.068, 0.24], [0.0, 0.0, 0.0, 1.0])
+    monkeypatch.setattr(grasp_controller, 'time', SimpleNamespace(sleep=lambda _delay: None))
+
+    success, message = controller._grasp_impl()
+
+    pos, rot = grasp_controller.cs66_forward_kinematics(moves[0])
+    np.testing.assert_allclose(pos, [0.551, -0.068, 0.24], atol=0.001)
+    np.testing.assert_allclose(rot[:, 2], [1.0, 0.0, 0.0], atol=0.001)
+    np.testing.assert_allclose(rot[:, 1], [0.0, 1.0, 0.0], atol=0.001)
+    if guard_status == 'triggered':
+        assert not success and '力保护' in message
+        assert controller._suppress_auto_home
+        assert len(moves) == 2 and not close_at
+        return
+    assert success and close_at == [5]
+    positions = [grasp_controller.cs66_forward_kinematics(goal)[0] for goal in moves[:5]]
+    np.testing.assert_allclose(positions, np.linspace(pos, [0.671, -0.068, 0.24], 5), atol=0.001)
+    assert moves[5:] == moves[3::-1]
