@@ -18,6 +18,7 @@ from scipy.spatial.transform import Rotation as Rot
 import rclpy
 from rclpy.executors import MultiThreadedExecutor
 from kybot_grasp.grasp_workflow import GraspPhase, world_offset
+from kybot_grasp.home_poses import HomePoseStore
 from kybot_grasp.motion_confirmation import MotionCheck, MotionFeedback
 
 from elite_robot_example.robot_cartesian_control import (
@@ -117,11 +118,6 @@ HANG_PALM_SIDE = 0.035      # 掌心在目标点右侧偏移（米，世界 Y-�
 HANG_PALM_BELOW = 0.0      # 掌心在目标点下方偏移（米，侧抓时一般取 0）
 HANG_RESHOOT_DIST = 0.30   # 悬挂模式补拍距离（米，沿光轴近拍，当前未启用）
 
-# 柔触手抓唯一观察/拍照位姿。
-# 关节角（度）: [-2.275, -23.385, -112.752, -73.579, 93.586, 93.073]
-SOFT_TOUCH_GROUND_OBSERVE_POSES = [
-    [-0.039706240, -0.408145246, -1.967893638, -1.284195810, 1.633383834, 1.624430295],
-]
 # 二指夹爪手指开合方向在法兰系下的轴（'x' 或 'y'）。
 # 抓躺倒瓶子时，该轴会被转到"垂直于瓶子长轴"的水平方向，
 # 让两指从瓶身两侧合拢。若实测发现夹爪顺着瓶子长轴合拢（夹不住/打滑），
@@ -129,9 +125,6 @@ SOFT_TOUCH_GROUND_OBSERVE_POSES = [
 TWO_FINGER_PINCH_AXIS = 'y'
 OBSERVE_WAIT = 5.0         # 观察位姿等待检测的时间（秒）
 
-HOME_JOINTS = [0.0, -1.57, 0.0, -1.57, 0.0, 0.0]
-# 柔触三指专用 Home 位（收拢位；其他夹爪仍用上面的 HOME_JOINTS 不变）
-HOME_JOINTS_SOFT_TOUCH = [-0.038, 0.344, -2.702, -1.083, 1.642, 1.470]
 SHOULDER_Z = 0.1625
 ARM_REACH = 0.92
 
@@ -140,6 +133,7 @@ GRASP_DATA_DIR = os.path.join(os.environ.get('ROBOT_PROJECT_ROOT', os.path.expan
                               'data', 'kybot_grasp')
 os.makedirs(GRASP_DATA_DIR, exist_ok=True)
 PLACE_POSE_FILE = os.path.join(GRASP_DATA_DIR, 'place_pose.json')
+HOME_POSES_FILE = os.path.join(GRASP_DATA_DIR, 'home_poses.json')
 if not os.path.exists(PLACE_POSE_FILE):
     import shutil
     shutil.copy2(os.path.join(GRASP_SHARE, 'config', 'place_pose.json'), PLACE_POSE_FILE)
@@ -168,7 +162,13 @@ class YoloGrasp:
         self.robot = robot if robot is not None else RobotCartesianControl()
         self.gripper = gripper if gripper is not None else create_gripper(
             gripper_name, self.robot)
-        self.workflow = workflow_for(self.gripper.name)
+        self.home_poses = HomePoseStore(HOME_POSES_FILE)
+        try:
+            self.workflow = self.home_poses.load(self.gripper.name)
+        except (OSError, ValueError) as error:
+            print(f'读取 {HOME_POSES_FILE} 失败，使用默认位姿：{error}')
+            self.workflow = workflow_for(self.gripper.name)
+        self.command_lock = threading.Lock()
         self.run_state = GraspRunState()
         self.targets = TargetState()
         self._locked_target = None
@@ -223,6 +223,31 @@ class YoloGrasp:
             _json.dump(self.place_joints, f)
         print(f"  放置位姿已记录到 {PLACE_POSE_FILE}")
         print(f"  关节角 = {np.round(self.place_joints, 4)}")
+
+    def save_home_pose(self, pose):
+        check = MotionCheck(self.motion_feedback)
+        deadline = time.monotonic() + 2.0
+        last_status = 'feedback_stale'
+        while time.monotonic() < deadline:
+            status = check.poll()
+            if status == 'stable_only':
+                joints = check.last[0]
+                break
+            if status != 'waiting_feedback':
+                last_status = status
+            time.sleep(0.05)
+        else:
+            if last_status == 'feedback_stale':
+                return False, '关节反馈缺失或过期，无法保存位姿'
+            return False, '机械臂未停稳，无法保存位姿'
+
+        try:
+            self.workflow = self.home_poses.save(self.gripper.name, pose, joints)
+        except (OSError, ValueError) as error:
+            return False, f'保存位姿失败：{error}'
+        label = '导航 Home' if pose == 'home' else '观察 Home2'
+        angles = '，'.join(f'J{i} {math.degrees(angle):.2f}°' for i, angle in enumerate(joints, 1))
+        return True, f'已保存{label}。{angles}'
 
 
     @property
@@ -1265,11 +1290,11 @@ class YoloGrasp:
         return True, "抓取完成"
 
     def home(self):
-        print("回零位...")
+        print("回导航 Home 位姿...")
         self.send_movej(self.workflow.home_joints)
         result = self.wait_motion_done(target_joints=self.workflow.home_joints)
         if result:
-            print("已回零")
+            print("已到导航 Home 位姿")
         return result
 
     def home2(self):
@@ -1315,7 +1340,7 @@ class YoloGrasp:
             return False, "张开放置失败，禁止回 Home2（物体可能仍被夹持）"
         time.sleep(self.gripper.close_delay)
 
-        # 3. 退回 Home2 收拢位姿（底盘导航期间的安全姿态）
+        # 3. 放置后退回 Home2。
         print("3. 退回 Home2 位姿...")
         self.send_movej(self.workflow.home2_joints)
         if not self.wait_motion_done(**self._motion_target):
@@ -1388,7 +1413,7 @@ def main():
     print(f"YOLO 抓取主程序（夹爪: {g.gripper.name}）")
     print(f"  IK: {g.gripper.ik_mode}  偏移: {g.gripper.grasp_offset_world}")
     print(f"  工具长度: {g.gripper.tool_length:.3f}m")
-    print("  键盘: g=抓取  o=张开  c=闭合  p=打印目标  f=打印力  h=回零  2=Home2  r=预备位姿")
+    print("  键盘: g=抓取  o=张开  c=闭合  p=打印目标  f=打印力  h=导航 Home  2=Home2  r=预备位姿")
     print("        j=示教放置位姿  l=放置  e=开关持续识别(调试)  t=切换目标类别  q=退出")
     print("  ROS服务: /yolo_grasp/grasp /grasp_hold /open /close /home /home2 /ready /place /status")
     print("  注意: 识别默认关闭（按需识别），抓取时自动临时开启；"
@@ -1413,9 +1438,19 @@ def main():
                         break
                     if cmd == 'q':
                         break
-                    elif cmd == 'g':
-                        ok, msg = g.grasp()
-                        print(f"  结果: {'成功' if ok else '失败'} - {msg}")
+                    elif cmd in ('g', 'h', '2', 'r', 'l'):
+                        if not g.command_lock.acquire(blocking=False):
+                            print('  机械臂正在执行动作或保存位姿')
+                            continue
+                        try:
+                            if cmd in ('g', 'l'):
+                                action = g.grasp if cmd == 'g' else g.place
+                                ok, msg = action()
+                                print(f"  结果: {'成功' if ok else '失败'} - {msg}")
+                            else:
+                                {'h': g.home, '2': g.home2, 'r': g.go_ready}[cmd]()
+                        finally:
+                            g.command_lock.release()
                     elif cmd == 'o':
                         open_ok = g.gripper.open()
                         print("  已张开" if open_ok is True else "  张开失败")
@@ -1434,17 +1469,8 @@ def main():
                         else:
                             print(f"  力: {np.round(g.latest_force, 2)}N  "
                                   f"幅值: {np.linalg.norm(g.latest_force):.2f}N")
-                    elif cmd == 'h':
-                        g.home()
-                    elif cmd == '2':
-                        g.home2()
-                    elif cmd == 'r':
-                        g.go_ready()
                     elif cmd == 'j':
                         g.teach_place_pose()
-                    elif cmd == 'l':
-                        ok, msg = g.place()
-                        print(f"  结果: {'成功' if ok else '失败'} - {msg}")
                     elif cmd == 'e':
                         g.perception_on = not getattr(g, 'perception_on', False)
                         if g._set_perception(g.perception_on):
@@ -1459,7 +1485,7 @@ def main():
                         pass
                     else:
                         print("  未知命令。g=抓取 o=张开 c=闭合 p=打印 f=打印力 "
-                              "h=回零 2=Home2 r=预备 j=示教放置 l=放置 "
+                              "h=导航 Home 2=Home2 r=预备 j=示教放置 l=放置 "
                               "e=开关识别 t=切换目标 q=退出")
             except KeyboardInterrupt:
                 pass

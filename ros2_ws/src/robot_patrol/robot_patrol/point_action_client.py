@@ -25,7 +25,7 @@ class PointActionClient:
         self.polish_cancel = node.create_client(
             trigger_type, '/elite_polish/cancel', callback_group=callback_group)
         self.grasp_home = node.create_client(
-            trigger_type, '/yolo_grasp/home2', callback_group=callback_group)
+            trigger_type, '/yolo_grasp/stow', callback_group=callback_group)
         self.polish_home = node.create_client(
             trigger_type, '/elite_polish/home', callback_group=callback_group)
         self.grasp_stop = node.create_publisher(
@@ -40,7 +40,7 @@ class PointActionClient:
             return SimpleNamespace(success=False, error_code='INVALID_DATA',
                                    message='不支持的机械臂动作：' + action)
         if self._active_action:
-            raise PatrolError('ARM_NOT_STOWED', '上一次机械臂动作尚未确认收回 Home2')
+            raise PatrolError('ARM_NOT_STOWED', '上一次机械臂动作尚未确认到达导航收臂位')
         client = self.grasp if action == 'grasp' else self.polish
         timeout = self.grasp_timeout if action == 'grasp' else self.polish_timeout
         return self._call(client, timeout, action, flags)
@@ -68,9 +68,9 @@ class PointActionClient:
                 self.grasp_home if action == 'grasp' else self.polish_home,
                 90.0, action, flags)
         except Exception as error:
-            raise PatrolError('ARM_NOT_STOWED', f'机械臂收回 Home2 异常：{error}') from error
+            raise PatrolError('ARM_NOT_STOWED', f'机械臂返回导航收臂位异常：{error}') from error
         if response is None or not response.success:
-            raise PatrolError('ARM_NOT_STOWED', '机械臂未确认收回 Home2，禁止继续导航')
+            raise PatrolError('ARM_NOT_STOWED', '机械臂未确认到达导航收臂位，禁止继续导航')
         self._active_action = ''
         self._pending_motion = None
         self._stop_unconfirmed = False
@@ -95,7 +95,7 @@ class PointActionClient:
                     time.sleep(0.05)
                 if future.done() and future.result().success:
                     self._stop_accepted = True
-                    return '已下发安全取消请求；仍需等待原动作结束并确认 Home2'
+                    return '已下发安全取消请求，仍需等待原动作结束并确认收臂'
         except Exception:
             pass
         return '停止未确认，联锁保持'
@@ -126,8 +126,7 @@ class PointActionClient:
             if future.done():
                 break
             if time.monotonic() >= deadline:
-                # Retain the future: retiring a request does not stop motion,
-                # and Home2 must not race an unfinished server workflow.
+                # Keep the future so the stow request waits for the active motion.
                 detail = self._stop(action)
                 return SimpleNamespace(success=False, error_code='ACTION_TIMEOUT',
                                        message=name + '等待超时；' + detail)

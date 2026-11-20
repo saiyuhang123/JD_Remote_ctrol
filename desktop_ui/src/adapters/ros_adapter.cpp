@@ -335,7 +335,9 @@ struct RosAdapter::Impl {
     return false;
   }
   template<class Service, class Callback>
-  void request(const QString &operation, const std::string &name, const std::shared_ptr<typename Service::Request> &req, Callback callback) {
+  void request(const QString &operation, const std::string &name,
+               const std::shared_ptr<typename Service::Request> &req, Callback callback,
+               int minimumTimeoutMs = 0) {
     auto &base = clients[name];
     if (!base) base = node->create_client<Service>(name);
     auto client = std::dynamic_pointer_cast<rclcpp::Client<Service>>(base);
@@ -351,8 +353,9 @@ struct RosAdapter::Impl {
     auto cancel = [client, done, id] { if (!done->exchange(true)) client->remove_pending_request(id); };
     cancelPending.emplace(key, cancel);
     // Map refinement and export can take longer than ordinary device services.
-    const int timeoutMs = operation == "save_state" && name.rfind("/loop_closure/save_", 0) == 0
-        ? std::max(config.serviceTimeoutMs, 180000) : config.serviceTimeoutMs;
+    if (operation == "save_state" && name.rfind("/loop_closure/save_", 0) == 0)
+      minimumTimeoutMs = std::max(minimumTimeoutMs, 180000);
+    const int timeoutMs = std::max(config.serviceTimeoutMs, minimumTimeoutMs);
     QTimer::singleShot(timeoutMs, owner, [this, client, done, id, operation, key] {
       if (!done->exchange(true)) { client->remove_pending_request(id); emit owner->requestFinished(operation, false, "服务响应超时，请检查节点日志和输出文件"); }
       cancelPending.erase(key);
@@ -637,9 +640,22 @@ void RosAdapter::armCommand(const QString &command) {
   const auto service = "/yolo_grasp/" + command.toStdString();
   if (!impl_->clients[service]) impl_->clients[service] = impl_->node->create_client<std_srvs::srv::Trigger>(service);
   auto request = std::make_shared<std_srvs::srv::Trigger::Request>();
-  impl_->request<std_srvs::srv::Trigger>("arm_" + command, service, request, [this](auto r) {
+  impl_->request<std_srvs::srv::Trigger>("arm_command", service, request, [this](auto r) {
     emit requestFinished("arm_command", r->success, QString::fromStdString(r->message));
-  });
+  }, command == "status" ? 0 : 300000);
+}
+void RosAdapter::saveArmPose(const QString &gripper, const QString &pose) {
+  const QString operation = "arm_pose/" + gripper;
+  const QStringList grippers{"linkerhand", "two_finger", "soft_touch"};
+  if (!grippers.contains(gripper) || (pose != "home" && pose != "home2")) {
+    emit requestFinished(operation, false, "夹爪或位姿类型无效");
+    return;
+  }
+  const auto service = QString("/yolo_grasp/%1/save_%2").arg(gripper, pose).toStdString();
+  auto request = std::make_shared<std_srvs::srv::Trigger::Request>();
+  impl_->request<std_srvs::srv::Trigger>(operation, service, request, [this, operation](auto r) {
+    emit requestFinished(operation, r->success, QString::fromStdString(r->message));
+  }, 4000);
 }
 void RosAdapter::polishCommand(const QString &command) {
   const QStringList allowed{"run", "cancel", "home"};
@@ -647,9 +663,10 @@ void RosAdapter::polishCommand(const QString &command) {
   const auto service = "/elite_polish/" + command.toStdString();
   if (!impl_->clients[service]) impl_->clients[service] = impl_->node->create_client<std_srvs::srv::Trigger>(service);
   auto request = std::make_shared<std_srvs::srv::Trigger::Request>();
-  impl_->request<std_srvs::srv::Trigger>("polish_" + command, service, request, [this](auto r) {
+  const int motionTimeoutMs = command == "run" ? 1020000 : command == "home" ? 120000 : 0;
+  impl_->request<std_srvs::srv::Trigger>("arm_command", service, request, [this](auto r) {
     emit requestFinished("arm_command", r->success, QString::fromStdString(r->message));
-  });
+  }, motionTimeoutMs);
 }
 void RosAdapter::setArmTarget(const QString &target) {
   if (target.trimmed().isEmpty()) { emit message("抓取目标类别不能为空"); return; }

@@ -20,6 +20,9 @@ SERVICE_READY_TIMEOUT = 5.0
 CMD_ACK_TIMEOUT = 8.0
 SERVICE_READY_POLL = 0.05
 
+PROBE_PRESENCE_COMMAND = 8
+PROBE_RETRY = -2
+
 # 张开确认：正压压力低于该值才认为已经松气（防止带压回 Home2）。
 OPEN_RELEASE_PRESSURE_MAX_KPA = 80.0
 OPEN_RELEASE_TIMEOUT = 10.0
@@ -30,7 +33,7 @@ class SoftTouchGripper(GripperBase):
     """柔触三指气动夹爪。
 
     依赖: gripper_control 包的 gripper_server 已运行。
-    默认 Modbus TCP: 192.168.3.200:502。
+    默认 Modbus TCP: 192.168.1.194:502。
 
     参数:
         pressure_limit:  正压上限 (kPa)
@@ -129,7 +132,7 @@ class SoftTouchGripper(GripperBase):
         return False
 
     def _request(self, command: int, value: int = 0, slave_id: int = 1,
-                 timeout: float = CMD_ACK_TIMEOUT):
+                 timeout: float = CMD_ACK_TIMEOUT, *, require_success: bool = True):
         """向 /gripper_command 发送一次请求，返回 Response 或 None。"""
         if not self._wait_service_ready():
             return None
@@ -173,7 +176,8 @@ class SoftTouchGripper(GripperBase):
             self._node.get_logger().error(
                 f'[{self.name}] /gripper_command 执行失败'
                 f'（command={command}）: {res.message}')
-            return None
+            if require_success:
+                return None
         return res
 
     def _call_gripper(self, command: int, value: int = 0, slave_id: int = 1,
@@ -337,3 +341,21 @@ class SoftTouchGripper(GripperBase):
             self._node.get_logger().warn(
                 f"[{self.name}] 服务不在线，请确认 gripper_server 已启动")
         return ok
+
+    def detect(self) -> bool | None:
+        """根据驱动试压期间测到的实际压差判断柔触是否接入。"""
+        if not self._wait_service_ready():
+            self.last_error = '柔触驱动未就绪'
+            return None
+        with self._cmd_lock:
+            result = self._request(PROBE_PRESENCE_COMMAND, require_success=False)
+        if result is None:
+            raise RuntimeError('柔触试压未收到结果')
+        if result.success and result.result_value in (0, 1):
+            self.last_error = ''
+            self._node.get_logger().info(result.message)
+            return result.result_value == 1
+        if not result.success and result.result_value == PROBE_RETRY:
+            self.last_error = result.message
+            return None
+        raise RuntimeError(result.message)

@@ -1,0 +1,125 @@
+#!/usr/bin/python3
+"""Apply the KYBOT SocketCAN configuration to the two installed USB ports."""
+
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+IP = '/usr/sbin/ip'
+USB_CONTROLLER = '3610000.usb'
+SETTINGS = {
+    'can1': ('2.2', 500000, '0.875'),
+    'can2': ('2.3.3', 1000000, '0.750'),
+}
+PORT_NAMES = {port: name for name, (port, _, _) in SETTINGS.items()}
+
+
+def links():
+    output = subprocess.check_output([IP, '-details', '-json', 'link', 'show'], text=True)
+    return {link['ifname']: link for link in json.loads(output)}
+
+
+def adapter_names():
+    adapters = {}
+    for adapter in Path('/sys/class/pcan').glob('pcanusb*'):
+        try:
+            device = (adapter / 'device').resolve(strict=True)
+            port = (device.parent / 'devpath').read_text().strip()
+            vendor = (device.parent / 'idVendor').read_text().strip()
+            current_name = (adapter / 'ndev').read_text().strip()
+        except FileNotFoundError:
+            continue
+        if USB_CONTROLLER in device.parts and vendor == '0c72' and port in PORT_NAMES:
+            adapters[PORT_NAMES[port]] = current_name
+    return adapters
+
+
+def link_set(name, *args):
+    subprocess.run([IP, 'link', 'set', 'dev', name, *args], check=True)
+
+
+def rename_plan(adapters, current_links):
+    changes = [(actual, target) for target, actual in adapters.items() if actual != target]
+    occupied = {actual for actual, _ in changes}
+    used_names = set(current_links) | set(SETTINGS)
+    move_out, move_in = [], []
+    for actual, target in changes:
+        current = current_links[actual]
+        if 'UP' in current['flags']:
+            raise RuntimeError(f'{actual} is active at USB port for {target}')
+        if target in current_links and target not in occupied:
+            raise RuntimeError(f'{target} already belongs to another interface')
+        temporary = f'kybotcan{current["ifindex"]}'
+        if temporary in used_names:
+            raise RuntimeError(f'{temporary} is already in use')
+        used_names.add(temporary)
+        move_out.append((actual, temporary))
+        move_in.append((temporary, target))
+    return move_out + move_in
+
+
+def ensure_names(adapters, current_links):
+    performed = []
+    try:
+        for original, name in rename_plan(adapters, current_links):
+            link_set(original, 'name', name)
+            performed.append((original, name))
+        mapped = adapter_names()
+        if any(mapped.get(name) != name for name in adapters):
+            raise RuntimeError(f'USB adapters do not match their configured names: {mapped}')
+    except (RuntimeError, subprocess.CalledProcessError):
+        for original, name in reversed(performed):
+            try:
+                link_set(name, 'name', original)
+            except subprocess.CalledProcessError as error:
+                print(f'Could not restore {name} to {original}: {error}', file=sys.stderr)
+        raise
+
+
+def has_settings(link, bitrate, sample_point):
+    info = link['linkinfo']['info_data']
+    timing = info.get('bittiming', {})
+    return (timing.get('bitrate') == bitrate
+            and timing.get('sample_point') == float(sample_point)
+            and info.get('restart_ms') == 0)
+
+
+def configure():
+    deadline = time.monotonic() + 8
+    while True:
+        current = links()
+        adapters = {
+            target: actual for target, actual in adapter_names().items()
+            if actual in current and current[actual].get('linkinfo', {}).get('info_kind') == 'can'
+        }
+        if len(adapters) == len(SETTINGS) or time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+    ensure_names(adapters, current)
+    missing = []
+    for name, (port, bitrate, sample_point) in SETTINGS.items():
+        if name not in adapters:
+            missing.append(f'{name} (USB {port})')
+            continue
+        link = links()[name]
+        if 'UP' not in link['flags']:
+            link_set(name, 'type', 'can', 'bitrate', str(bitrate),
+                     'sample-point', sample_point, 'restart-ms', '0')
+            link_set(name, 'up')
+            link = links()[name]
+        if 'UP' not in link['flags'] or not has_settings(link, bitrate, sample_point):
+            raise RuntimeError(f'{name} is not up at {bitrate} bit/s and sample point {sample_point}')
+        print(f'{name}: USB {port}, {bitrate} bit/s, sample point {sample_point}, UP')
+    if missing:
+        print('Waiting for connected CAN adapters: ' + ', '.join(missing), file=sys.stderr)
+    if 'can1' not in adapters:
+        raise RuntimeError('Chassis CAN adapter is unavailable')
+
+
+if __name__ == '__main__':
+    try:
+        configure()
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+        sys.exit(f'KYBOT CAN initialization failed: {error}')

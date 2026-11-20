@@ -1,0 +1,2 @@
+# Pelco-D camera head, verified on this USB adapter.
+SUBSYSTEM=="tty", KERNEL=="ttyACM[0-9]*", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d3", ATTRS{serial}=="5D01007464", SYMLINK+="ptz485", OWNER="nvidia", GROUP="dialout", MODE="0660"

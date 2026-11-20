@@ -20,7 +20,7 @@ def generate_launch_description():
     camera = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(PathJoinSubstitution([
             FindPackageShare('percipio_camera'), 'launch', 'percipio_camera.launch.py'])),
-        launch_arguments={'device_ip': '', 'color_resolution': '1280x960',
+        launch_arguments={'device_ip': LaunchConfiguration('camera_ip'), 'color_resolution': '1280x960',
                           'depth_resolution': '1280x960'}.items())
     manager = Node(package='kybot_grasp', executable='kybot_grasp_manager',
                    name='kybot_grasp_manager', output='screen', parameters=[{
@@ -39,7 +39,9 @@ def generate_launch_description():
                          name='elite_polish_bridge', output='screen', condition=polishing)
     return LaunchDescription([
         DeclareLaunchArgument('robot_ip', default_value='192.168.1.212'),
-        DeclareLaunchArgument('local_ip', default_value='192.168.1.102'),
+        DeclareLaunchArgument('camera_ip', default_value='192.168.1.171', description='Percipio 相机 IP'),
+        DeclareLaunchArgument('local_ip', default_value='0.0.0.0',
+                              description='0.0.0.0 使用驱动连接机械臂时的本地地址'),
         DeclareLaunchArgument('use_fake_hardware', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('auto_probe', default_value='true', choices=['true', 'false']),
         DeclareLaunchArgument('target_class', default_value='apple'),

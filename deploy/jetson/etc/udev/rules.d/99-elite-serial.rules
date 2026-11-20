@@ -1,0 +1,5 @@
+# 按物理 USB 端口为 IMU / 二指夹爪固定串口别名（稳定，不随枚举顺序变化）
+# 若 USB 线插到了别的口，需重新 udevadm info -a -n /dev/ttyCH341USB* 查 KERNELS
+# 2026-08-14 重新绑定: 实测 1-2.3.2 应答 Modbus id=1 (夹爪), 1-2.4.1 为 IMU
+SUBSYSTEM=="tty", KERNELS=="1-2.4.1",   SYMLINK+="ttyIMU",     MODE="0666"
+SUBSYSTEM=="tty", KERNELS=="1-2.3.2",   ENV{ID_SERIAL_SHORT}!="5D01007464", SYMLINK+="ttyGripper", MODE="0666"

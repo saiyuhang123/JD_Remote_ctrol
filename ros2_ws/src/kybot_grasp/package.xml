@@ -25,6 +25,8 @@
   <exec_depend>service_interfaces</exec_depend>
   <exec_depend>linker_hand_ros2_sdk</exec_depend>
   <exec_depend>gripper_control</exec_depend>
+  <exec_depend>elite_polish_app</exec_depend>
+  <exec_depend>kybot_brain</exec_depend>
   <exec_depend>python3-numpy</exec_depend>
   <exec_depend>python3-scipy</exec_depend>
   <exec_depend>python3-opencv</exec_depend>

@@ -185,7 +185,9 @@ private slots:
     window.findChild<QTabWidget *>("controlWorkspaceTabs")->setCurrentIndex(1);
     auto *arm = window.findChild<QCheckBox *>("enableControl");
     auto *relocate = window.findChild<QPushButton *>("setInitialPose");
-    auto *logs = window.findChild<QPlainTextEdit *>();
+    auto *logPanel = window.findChild<QWidget *>("consoleLogPanel");
+    QVERIFY(logPanel);
+    auto *logs = logPanel->findChild<QPlainTextEdit *>();
     QVERIFY(arm && relocate && logs);
     arm->setChecked(true); QTest::qWait(600);
     QTest::mouseClick(relocate, Qt::LeftButton);

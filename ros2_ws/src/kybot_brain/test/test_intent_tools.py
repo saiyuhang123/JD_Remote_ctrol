@@ -503,7 +503,7 @@ def test_constructor_wires_requested_topics_and_services(module, monkeypatch):
             '/odometry/filtered', '/detection_events', '/tts_say', '/cmd_vel',
             '/emergency_stop', '/yolo/target_class'} <= topics
     assert {'/ocr/recognize', '/ptz/get_pose', '/ptz/set_pose',
-            '/gas_detector/set_enabled', '/yolo_grasp/home2'} <= services
+            '/gas_detector/set_enabled', '/yolo_grasp/stow'} <= services
     assert len(instance._subscriptions) == 6
 
 

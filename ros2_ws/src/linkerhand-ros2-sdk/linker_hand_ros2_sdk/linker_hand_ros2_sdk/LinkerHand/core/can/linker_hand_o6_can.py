@@ -14,7 +14,7 @@ class LinkerHandO6Can:
         self.baudrate = baudrate
         self.open_can = OpenCan(load_yaml=yaml)
 
-        self.x01 = [0] * 6 # 关节位置
+        self._joint_state = (0.0, [-1] * 6)  # 收到位置反馈的时间和六轴位置
         self.x02 = [-1] * 6 # 转矩限制
         self.x05 = [0] * 6 # 速度
         self.x07 = [-1] * 6 # 加速度
@@ -217,13 +217,14 @@ class LinkerHandO6Can:
 
     def process_response(self, msg):
         """Process received CAN messages."""
-        if msg.arbitration_id == self.can_id:
+        if msg.arbitration_id == self.can_id and msg.is_rx and msg.data:
             frame_type = msg.data[0]
             response_data = msg.data[1:]
             if len(list(response_data)) == 0:
                 return
             if frame_type == 0x01:   # 0x01
-                self.x01 = list(response_data)
+                if len(response_data) == 6:
+                    self._joint_state = (time.monotonic(), list(response_data))
             elif frame_type == 0x02:    # 0x02
                 self.x02 = list(response_data)
             elif frame_type == 0x05: # Set speed
@@ -312,10 +313,11 @@ class LinkerHandO6Can:
 
     def get_current_status(self):
         self.send_frame(0x01, [],sleep=0.005)
-        return self.x01
+        return self.get_current_pub_status()
         
     def get_current_pub_status(self):
-        return self.x01
+        received_at, position = self._joint_state
+        return position if time.monotonic() - received_at <= 1.0 else [-1] * 6
 
     def get_speed(self):
         self.send_frame(0x05, [],sleep=0.002)

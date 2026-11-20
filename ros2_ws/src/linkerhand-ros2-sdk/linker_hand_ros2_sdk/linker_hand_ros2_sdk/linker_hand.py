@@ -27,6 +27,7 @@ class LinkerHand(Node):
         self.declare_parameter('is_touch', False)
         self.declare_parameter('can', 'can0')
         self.declare_parameter('modbus', "None")        
+        self.declare_parameter('initialize_hand', True)
 
         # ros时间获取
         self.stamp_clock = Clock()
@@ -119,6 +120,8 @@ class LinkerHand(Node):
                 self.is_touch = False
             
         self.embedded_version = self.api.get_embedded_version()
+        if not self.get_parameter('initialize_hand').value:
+            return
         pose = None
         torque = [200, 200, 200, 200, 200]
         speed = [200, 250, 250, 250, 250]

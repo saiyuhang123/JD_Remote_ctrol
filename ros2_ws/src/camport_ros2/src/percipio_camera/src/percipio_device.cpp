@@ -313,15 +313,16 @@ int GigEBase::parse_xml_parameters(const std::string& xml)
 }
 
 //percipio camera 初始化，打开相机,配置参数,使能数据流
-PercipioDevice::PercipioDevice(const char* faceId, const char* deviceId)
+PercipioDevice::PercipioDevice(const char* faceId, const char* deviceId, const char* deviceIp)
     : alive(false),
       hIface(nullptr),
       handle(nullptr)
 {
-    TY_STATUS status = device_open(faceId, deviceId);
+    TY_STATUS status = device_open(faceId, deviceId, deviceIp);
     if(TY_STATUS_OK == status) {
         strFaceId = faceId;
-        strDeviceId = deviceId;
+        strDeviceId = base_info.id;
+        strDeviceIp = deviceIp;
     }
 
     DepthDomainTimeFilterMgrPtr = std::make_unique<DepthTimeDomainMgr>(m_depth_time_domain_frame_num);
@@ -331,7 +332,7 @@ PercipioDevice::PercipioDevice(const char* faceId, const char* deviceId)
 //此功能只有在开启设备自动重连 且相机发生事实离线问题时会被主动调用，
 TY_STATUS  PercipioDevice::Reconnect()
 {
-    TY_STATUS status = device_open(strFaceId.c_str(), strDeviceId.c_str());
+    TY_STATUS status = device_open(strFaceId.c_str(), strDeviceId.c_str(), strDeviceIp.c_str());
     if(TY_STATUS_OK != status) 
         return status;
 
@@ -343,7 +344,7 @@ TY_STATUS  PercipioDevice::Reconnect()
     return TY_STATUS_OK;
 }
 
-TY_STATUS PercipioDevice::device_open(const char* faceId, const char* deviceId)
+TY_STATUS PercipioDevice::device_open(const char* faceId, const char* deviceId, const char* deviceIp)
 {
     TY_STATUS status;
     status = TYOpenInterface(faceId, &hIface);
@@ -352,18 +353,33 @@ TY_STATUS PercipioDevice::device_open(const char* faceId, const char* deviceId)
         return status;
     }
   
-    status = TYOpenDevice(hIface, deviceId, &handle);
+    const bool open_by_ip = deviceIp[0] != '\0';
+    if (open_by_ip) {
+        status = TYOpenDeviceWithIP(hIface, deviceIp, &handle);
+    } else {
+        status = TYOpenDevice(hIface, deviceId, &handle);
+    }
     if(status != TY_STATUS_OK) {
         RCLCPP_ERROR_STREAM(rclcpp::get_logger(LOG_HEAD_PERCIPIO_DEVICE), "Open device fail : " << status);
         TYCloseInterface(hIface);
+        hIface = nullptr;
+        handle = nullptr;
         return status;
     }
 
     status = TYGetDeviceInfo(handle, &base_info);
-    if(status != TY_STATUS_OK) {
+    if (status != TY_STATUS_OK) {
         RCLCPP_ERROR_STREAM(rclcpp::get_logger(LOG_HEAD_PERCIPIO_DEVICE), "Invalid device handle  : " << status);
+    } else if (open_by_ip && deviceId[0] != '\0' && std::string(base_info.id) != deviceId) {
+        RCLCPP_ERROR(rclcpp::get_logger(LOG_HEAD_PERCIPIO_DEVICE),
+                     "Camera at %s has serial %s, expected %s", deviceIp, base_info.id, deviceId);
+        status = TY_STATUS_INVALID_PARAMETER;
+    }
+    if(status != TY_STATUS_OK) {
         TYCloseDevice(handle);
         TYCloseInterface(hIface);
+        handle = nullptr;
+        hIface = nullptr;
         return status;
     }
 
@@ -468,10 +484,10 @@ PercipioDevice::~PercipioDevice()
         device_reconnect_thread = nullptr;
     }
 
-    TYCloseDevice(handle);
+    if (handle) TYCloseDevice(handle);
     handle = nullptr;
 
-    TYCloseInterface(hIface);
+    if (hIface) TYCloseInterface(hIface);
     hIface = nullptr;
 }
 

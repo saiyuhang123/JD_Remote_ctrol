@@ -31,7 +31,7 @@ class TwoFingerGripper(GripperBase):
     """Inspire 4B4C 二指电动夹爪。
 
     依赖: inspire_gripper 包的 Gripper_control_node 已运行。
-    默认串口 /dev/ttyGripper（原 ttyCH341USB1）, 115200 baud, gripper_id=1。
+    串口由驱动按设备别名或 USB 物理口查找，115200 baud，gripper_id=1。
 
     参数:
         gripper_id:  夹爪 ID (1-254)
@@ -396,6 +396,9 @@ class TwoFingerGripper(GripperBase):
                 return False
             self._close_confirmed = self.wait_closed()
             return self._close_confirmed
+
+    def detect(self) -> bool | None:
+        return True if self.get_status() is not None else None
 
     def validate(self) -> bool:
         """检查夹爪服务是否在线。"""

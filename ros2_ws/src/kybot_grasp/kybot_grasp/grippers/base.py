@@ -117,6 +117,10 @@ class GripperBase(ABC):
         self.last_error = '未实现控制通道自检'
         return False
 
+    def detect(self) -> bool | None:
+        """返回连接状态，反馈尚未就绪时返回 None 以便重试。"""
+        return True if self.validate() else None
+
     def wait_ready(self, timeout: float = 30.0) -> bool:
         """启动自检：等待控制通道就绪（最多 timeout 秒）。
 

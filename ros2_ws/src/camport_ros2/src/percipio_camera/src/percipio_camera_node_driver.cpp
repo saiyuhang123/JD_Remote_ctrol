@@ -60,20 +60,51 @@ void PercipioCameraNodeDriver::init() {
 }
 
 void PercipioCameraNodeDriver::startDevice() {
+    if (!device_ip_.empty()) {
+        // Open a configured IP before device discovery, which can cause SDK error -1005.
+        while (rclcpp::ok() && !openDeviceByIp()) {
+            RCLCPP_WARN(logger_, "Could not open camera at %s. Retrying", device_ip_.c_str());
+            rclcpp::sleep_for(std::chrono::seconds(1));
+        }
+        return;
+    }
+
     TY_STATUS status;
     std::vector<TY_DEVICE_BASE_INFO> selected;
-    while(true) {
+    while(rclcpp::ok()) {
         selected.clear();
         status = selectDevice(TY_INTERFACE_ALL, device_serial_number_, device_ip_, 1, selected);
         if(status != TY_STATUS_OK || selected.size() == 0) {
             RCLCPP_ERROR_STREAM(logger_, "Not found any device!");
             continue;
         }
-        TY_DEVICE_BASE_INFO& selectedDev = selected[0];
-        if(initializeDevice(selectedDev)) {
-            break;
+        const auto& device = selected.front();
+        if (initializeDevice(device.iface.id, device.id)) {
+            return;
         }
     }
+}
+
+bool PercipioCameraNodeDriver::openDeviceByIp() {
+    uint32_t count = 0;
+    if (TYUpdateInterfaceList() != TY_STATUS_OK ||
+        TYGetInterfaceNumber(&count) != TY_STATUS_OK || count == 0) {
+        return false;
+    }
+    std::vector<TY_INTERFACE_INFO> interfaces(count);
+    if (TYGetInterfaceList(interfaces.data(), count, &count) != TY_STATUS_OK) {
+        return false;
+    }
+    interfaces.resize(count);
+    for (auto type : {TY_INTERFACE_ETHERNET, TY_INTERFACE_IEEE80211}) {
+        for (const auto& interface : interfaces) {
+            if (interface.type == type &&
+                initializeDevice(interface.id, device_serial_number_.c_str(), device_ip_.c_str())) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 void PercipioCameraNodeDriver::onCameraEventCallback(PercipioDevice* Handle, TY_EVENT_INFO *event_info)
@@ -90,8 +121,8 @@ void PercipioCameraNodeDriver::onCameraEventCallback(PercipioDevice* Handle, TY_
     }
 }
 
-bool PercipioCameraNodeDriver::initializeDevice(const TY_DEVICE_BASE_INFO& device) {
-    percipio_device = std::make_shared<PercipioDevice>(device.iface.id, device.id);
+bool PercipioCameraNodeDriver::initializeDevice(const char* interface_id, const char* serial_number, const char* ip) {
+    percipio_device = std::make_shared<PercipioDevice>(interface_id, serial_number, ip);
     if(!percipio_device->isAlive()) 
         return false;
 

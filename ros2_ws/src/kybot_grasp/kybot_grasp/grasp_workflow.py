@@ -54,13 +54,17 @@ class WorkflowPolicy:
     side_approach: bool = False
 
 
-HOME_JOINTS = (0.0, -1.57, 0.0, -1.57, 0.0, 0.0)
+# 三种夹爪的默认导航收臂姿态，按 CS66 的 J1 至 J6 顺序记录，单位弧度。
+HOME_JOINTS = (
+    -0.0081902460, -0.6691615794, -2.6623237289,
+    -1.2190033996, 1.6264960321, 1.5039122394,
+)
 HOME2_JOINTS = (
     0.03748942, -0.87674848, -2.49130630, -0.28187875, 1.62649603, 1.50390551,
 )
-SOFT_HOME_JOINTS = (-0.038, 0.344, -2.702, -1.083, 1.642, 1.470)
-SOFT_TOUCH_OBSERVE_POSES = (
-    (-0.039706240, -0.408145246, -1.967893638, -1.284195810, 1.633383834, 1.624430295),
+SOFT_TOUCH_HOME2_JOINTS = (
+    0.0374849123, -0.8767484803, -2.4913063030,
+    -0.6515491865, 1.6264960321, 1.5039055058,
 )
 
 WORKFLOWS = {
@@ -78,11 +82,12 @@ WORKFLOWS = {
         force_dive_total=0.15, lift_before_close=0.006,
         observation_label='Home2 观察位姿', side_approach=True),
     'soft_touch': WorkflowPolicy(
-        name='soft_touch', observation_poses=SOFT_TOUCH_OBSERVE_POSES,
-        alternate_observation_poses=(), home_joints=SOFT_HOME_JOINTS,
-        home2_joints=SOFT_HOME_JOINTS, joint_space_motion=True,
+        name='soft_touch', observation_poses=(SOFT_TOUCH_HOME2_JOINTS,),
+        alternate_observation_poses=(), home_joints=HOME_JOINTS,
+        home2_joints=SOFT_TOUCH_HOME2_JOINTS, joint_space_motion=True,
         force_dive_total=0.20, lift_before_close=0.006,
-        top_down_reshoot=True, pressure_confirmation=True),
+        top_down_reshoot=True, pressure_confirmation=True,
+        observation_label='柔触 Home2 观察位姿'),
 }
 
 

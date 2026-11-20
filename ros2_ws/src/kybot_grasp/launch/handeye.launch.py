@@ -27,6 +27,7 @@ def generate_launch_description():
         PythonLaunchDescriptionSource(PathJoinSubstitution([
             FindPackageShare('percipio_camera'), 'launch', 'percipio_camera.launch.py'])),
         launch_arguments={
+            'device_ip': LaunchConfiguration('camera_ip'),
             'color_resolution': '1280x960',
             'depth_enable': 'false',
             'depth_registration_enable': 'false',
@@ -53,6 +54,7 @@ def generate_launch_description():
     bool_choices = ['true', 'false']
     return LaunchDescription([
         DeclareLaunchArgument('robot_ip', default_value='192.168.1.212', description='CS66 控制柜 IP'),
+        DeclareLaunchArgument('camera_ip', default_value='192.168.1.171', description='Percipio 相机 IP'),
         DeclareLaunchArgument('local_ip', default_value='192.168.1.102', description='Jetson 有线网口 IP'),
         DeclareLaunchArgument('start_robot', default_value='true', choices=bool_choices,
                               description='启动 CS66 驱动。复用已运行的驱动时设为 false。'),

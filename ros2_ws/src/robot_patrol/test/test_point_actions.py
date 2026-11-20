@@ -115,7 +115,7 @@ def test_action_client_uses_existing_services_and_stows_before_departure():
     assert result.success
     client.depart()
     assert node.clients['/yolo_grasp/grasp_hold'].calls == 1
-    assert node.clients['/yolo_grasp/home2'].calls == 1
+    assert node.clients['/yolo_grasp/stow'].calls == 1
     result = client.run('polish', NS())
     assert result.success
     client.depart()

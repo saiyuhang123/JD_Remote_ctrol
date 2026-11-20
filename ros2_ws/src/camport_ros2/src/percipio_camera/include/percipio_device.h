@@ -189,7 +189,7 @@ protected:
 class PercipioDevice
 {
     public:
-        PercipioDevice(const char* faceId, const char* deviceId);
+        PercipioDevice(const char* faceId, const char* deviceId, const char* deviceIp = "");
         ~PercipioDevice();
 
         void set_workmode(percipio_dev_workmode mode) { workmode = mode; }
@@ -265,6 +265,7 @@ class PercipioDevice
 
         std::string strFaceId;
         std::string strDeviceId;
+        std::string strDeviceIp;
         std::vector<percipio_stream_property> m_streams;
 
         bool alive;
@@ -332,7 +333,7 @@ class PercipioDevice
         void softTriggerSend();
         void frameDataReceive();
 
-        TY_STATUS device_open(const char* faceId, const char* deviceId);
+        TY_STATUS device_open(const char* faceId, const char* deviceId, const char* deviceIp);
 
         bool resolveStreamResolution(const std::string& resolution_, uint32_t& width, uint32_t& height);
         std::string parseStreamFormat(const std::string& format);

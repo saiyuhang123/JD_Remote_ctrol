@@ -19,6 +19,7 @@ include_directories(include ${ament_INCLUDE_DIRS})
 
 # 添加可执行文件
 add_executable(Gripper_control_node src/Gripper_control.cpp)
+target_compile_features(Gripper_control_node PRIVATE cxx_std_17)
 
 # 添加依赖
 ament_target_dependencies(Gripper_control_node

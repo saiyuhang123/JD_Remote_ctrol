@@ -1,4 +1,5 @@
 import time
+from functools import partial
 
 import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
@@ -42,12 +43,36 @@ class GraspRosInterface:
         for name, callback in (
                 ('grasp', self._grasp), ('grasp_hold', self._grasp_hold),
                 ('open', self._open), ('close', self._close),
-                ('home', self._home), ('home2', self._home2),
+                ('home', self._home), ('home2', self._home2), ('stow', self._home),
                 ('ready', self._ready), ('place', self._place),
                 ('status', self._status)):
+            if name not in ('open', 'close', 'status'):
+                callback = self._exclusive_motion(callback)
             self.robot.create_service(
                 Trigger, '/yolo_grasp/' + name, callback,
                 callback_group=self.callback_group)
+        for pose in ('home', 'home2'):
+            name = f'/yolo_grasp/{controller.gripper.name}/save_{pose}'
+            self.robot.create_service(
+                Trigger, name, self._exclusive_motion(partial(self._save_home_pose, pose)),
+                callback_group=self.callback_group)
+
+    def _exclusive_motion(self, callback):
+        def handle(request, response):
+            lock = self.controller.command_lock
+            if not lock.acquire(blocking=False):
+                response.success = False
+                response.message = '机械臂正在执行动作或保存位姿'
+                return response
+            try:
+                return callback(request, response)
+            finally:
+                lock.release()
+        return handle
+
+    def _save_home_pose(self, pose, _request, response):
+        response.success, response.message = self.controller.save_home_pose(pose)
+        return response
 
     def publish_script(self, script):
         message = String(data=script)
@@ -126,9 +151,9 @@ class GraspRosInterface:
             '已闭合', '夹爪闭合失败（命令回执或闭合反馈未确认）')
 
     def _home(self, _request, response):
-        self.robot.get_logger().info('[服务] 收到回零指令')
+        self.robot.get_logger().info('[服务] 收到回导航 Home 指令')
         return self._control_response(
-            response, self.controller.home, self.controller, '已回零位', '回零失败')
+            response, self.controller.home, self.controller, '已到导航 Home 位姿', '回导航 Home 失败')
 
     def _home2(self, _request, response):
         self.robot.get_logger().info('[服务] 收到回 Home2 指令')

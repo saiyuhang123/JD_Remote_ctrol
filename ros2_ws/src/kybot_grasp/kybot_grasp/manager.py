@@ -22,7 +22,8 @@ class GripperManager(Node):
         self.declare_parameter('end_effector', 'auto')
         self.declare_parameter('perception_mode', 'auto')
         self.selected = ''
-        self.message = '等待夹爪自动检测'
+        self.detected_grippers = ()
+        self.message = '等待末端自动检测'
         self.busy = False
         self.processes = {}
         self.task_processes = []
@@ -38,39 +39,51 @@ class GripperManager(Node):
 
     def publish_status(self):
         with self._lock:
+            ready = bool(self.selected) and not self.busy and self.services_ready()
             payload = {'selected': self.selected, 'busy': self.busy,
-                       'ready': bool(self.selected) and not self.busy,
+                       'detected_grippers': self.detected_grippers,
+                       'ready': ready,
                        'message': self.message,
-                       'task_running': any(process.poll() is None for process in self.task_processes)}
+                       'task_running': ready or any(process.poll() is None for process in self.task_processes)}
         self.status_pub.publish(String(data=json.dumps(payload, ensure_ascii=False)))
 
+    def services_ready(self):
+        services = {name for name, _ in self.get_service_names_and_types()}
+        if self.selected == 'polish':
+            return ({'/elite_polish/run', '/elite_polish/cancel', '/elite_polish/home'} <= services
+                    and self.count_subscribers('/elite_forceapp_cmd') > 0
+                    and self.count_publishers('/elite_forceapp_cmd_result') > 0)
+        return {'/yolo_grasp/grasp_hold', '/yolo_grasp/status'} <= services
+
     def start_callback(self, _request, response):
-        self._closing = False
-        if self.busy:
-            response.success = False
-            response.message = '夹爪检测或启动正在进行'
-            return response
-        if self.selected:
-            response.success = True
-            response.message = '抓取系统已就绪：' + self.selected
-            return response
-        self.start_probe()
+        with self._lock:
+            if self.busy or (self._worker is not None and self._worker.is_alive()):
+                response.success = False
+                response.message = '末端检测或启动正在进行'
+                return response
+            if self.selected:
+                response.success = True
+                response.message = '已选择末端：' + self.selected
+                return response
+            self._closing = False
+            self.start_probe()
         response.success = True
-        response.message = '已开始夹爪自动检测'
+        response.message = '已开始末端自动检测'
         return response
 
     def stop_callback(self, _request, response):
         self.stop_all()
         response.success = True
-        response.message = '已停止抓取任务和本管理器启动的夹爪驱动'
+        response.message = '已停止本管理器启动的末端控制进程'
         return response
 
     def start_probe(self):
         with self._lock:
             if self._closing or self.busy or self.selected:
                 return
+            self.detected_grippers = ()
             self.busy = True
-            self.message = '正在检测夹爪，全程只读，不执行开合'
+            self.message = '正在检测末端'
             self._worker = threading.Thread(target=self.probe, daemon=True)
             self._worker.start()
 
@@ -100,7 +113,8 @@ class GripperManager(Node):
         if name == 'linkerhand':
             if self.node_present('linker_hand_sdk'):
                 return None
-            return self.start_process(name, ['ros2', 'run', 'linker_hand_ros2_sdk', 'linker_hand_sdk'])
+            return self.start_process(name, ['ros2', 'launch', 'linker_hand_ros2_sdk',
+                                             'linker_hand.launch.py', 'initialize_hand:=false'])
         if name == 'two_finger':
             if self.node_present('Gripper_control'):
                 return None
@@ -111,61 +125,94 @@ class GripperManager(Node):
             return self.start_process(name, ['ros2', 'launch', 'gripper_control', 'soft_touch.launch.py'])
         raise ValueError(name)
 
+    def wait_detected(self, gripper) -> bool | None:
+        deadline = time.monotonic() + float(self.get_parameter('probe_timeout_sec').value)
+        while not self._closing:
+            detected = gripper.detect()
+            if detected is not None:
+                return detected
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.5, remaining))
+        return None
+
     def probe(self):
-        ready = []
+        detected = []
+        soft_touch_probe_error = ''
         try:
             mode = str(self.get_parameter('end_effector').value)
-            if mode == 'polish':
-                with self._lock:
-                    self.selected = 'polish'
-                    self.busy = False
-                    self.message = '已手动选择打磨头；不执行夹爪识别'
-                return
-            names = (('linkerhand', 'two_finger', 'soft_touch')
-                     if mode == 'auto' else (mode,))
+            names = {'auto': ('linkerhand', 'two_finger', 'soft_touch'), 'polish': ()}.get(mode, (mode,))
             for name in names:
-                if self._closing:
-                    return
                 with self._lock:
-                    self.message = '正在检测：' + name
-                process = self.ensure_driver(name)
+                    if self._closing:
+                        return
+                    self.message = ('正在短时试压，检测柔触三指气爪'
+                                    if name == 'soft_touch' else '正在检测：' + name)
+                    process = self.ensure_driver(name)
                 gripper = create_gripper(name, self)
-                timeout = float(self.get_parameter('probe_timeout_sec').value)
-                if gripper.wait_ready(timeout=timeout):
-                    ready.append(name)
+                present = self.wait_detected(gripper)
+                if present:
+                    detected.append(name)
                     self.get_logger().info(f'夹爪响应正常：{name}')
                 else:
-                    self.stop_process(process)
-                    self.processes.pop(name, None)
-                    self.get_logger().warn(f'夹爪无响应：{name}')
+                    if name == 'soft_touch' and present is None:
+                        soft_touch_probe_error = gripper.last_error or '控制盒未返回试压结果'
+                    with self._lock:
+                        if self._closing:
+                            return
+                        self.stop_process(process)
+                        self.processes.pop(name, None)
+                    self.get_logger().warn(f'未检测到夹爪：{name}')
             with self._lock:
-                self.busy = False
-                if len(ready) == 1:
-                    self.selected = ready[0]
+                if self._closing:
+                    return
+                self.detected_grippers = tuple(detected)
+                if len(detected) == 1:
+                    self.selected = detected[0]
                     self.message = '已识别并选择：' + self.selected
-                elif not ready:
-                    self.message = '未检测到夹爪响应，请检查供电、接口和驱动'
+                elif len(detected) > 1:
+                    self.message = '末端冲突，多个夹爪同时响应：' + '、'.join(detected)
+                    for process in self.processes.values():
+                        self.stop_process(process)
+                    self.processes.clear()
+                elif soft_touch_probe_error:
+                    self.message = '柔触试压未完成：' + soft_touch_probe_error
+                elif mode in ('auto', 'polish'):
+                    self.selected = 'polish'
+                    self.message = ('检测完成，未识别到夹爪，已选择打磨头'
+                                    if mode == 'auto' else '已选择打磨头')
                 else:
-                    self.message = '多个夹爪同时响应：' + '、'.join(ready) + '；拒绝自动选择'
-            if len(ready) == 1:
-                self.start_tasks()
-            elif len(ready) > 1:
-                for process in self.processes.values():
-                    self.stop_process(process)
-                self.processes.clear()
+                    self.message = '未检测到夹爪响应，请检查供电、接口和驱动'
+                if self.selected and mode != 'polish':
+                    self.start_tasks()
+                self.busy = False
         except Exception as error:
             with self._lock:
+                if self._closing:
+                    return
                 self.busy = False
                 self.message = '夹爪检测异常：' + str(error)
             self.get_logger().error(self.message)
         finally:
-            self.publish_status()
+            if rclpy.ok():
+                self.publish_status()
 
     def start_tasks(self):
         with self._lock:
             if self._closing or not self.selected:
                 return
             name = self.selected
+            if name == 'polish':
+                tasks = []
+                if not self.node_present('ysURForceAppControl'):
+                    tasks.append(self.start_process('polish_core', ['ros2', 'launch',
+                        'elite_polish_app', 'elite_polish.launch.py', 'interactive:=false']))
+                if not self.node_present('elite_polish_bridge'):
+                    tasks.append(self.start_process('polish_bridge', ['ros2', 'run',
+                        'kybot_brain', 'polish_bridge']))
+                self.task_processes = tasks
+                return
             target = str(self.get_parameter('target_class').value)
             rgbd = self.get_parameter('perception_mode').value == 'rgbd'
             perception_mode = 'linkerhand' if rgbd or name == 'linkerhand' else 'two_finger'
@@ -179,8 +226,9 @@ class GripperManager(Node):
         with self._lock:
             self._closing = True
             self.selected = ''
+            self.detected_grippers = ()
             self.busy = False
-            self.message = '抓取系统已停止'
+            self.message = '末端系统已停止'
             processes = list(self.processes.values())
             self.processes.clear()
             self.task_processes.clear()

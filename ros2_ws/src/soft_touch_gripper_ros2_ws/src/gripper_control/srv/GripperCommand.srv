@@ -15,9 +15,11 @@
 # 状态查询:
 #   6 = READ_POSITIVE_FEEDBACK      读正压反馈 (离散输入 0x0200, 0/1)
 #   7 = READ_NEGATIVE_FEEDBACK      读负压反馈 (离散输入 0x0201, 0/1)
+# 柔触识别:
+#   8 = PROBE_PRESENCE             短时施加负压，量测实际压差后释放
 # =======================================
 
-uint8 command       # 命令类型，取值 0~7
+uint8 command       # 命令类型，取值 0~8
 
 # 参数值（仅 command 4/5 时需要，其它命令忽略）
 int32 value
@@ -28,4 +30,4 @@ uint8 slave_id 1
 ---
 bool   success       # 是否执行成功
 string message       # 执行结果描述
-int32  result_value  # 查询返回值 (command 6/7 时存放 0/1)
+int32  result_value  # command 6/7: 0/1。command 8: 1 有稳定压差，0 压差不足，-1 故障，-2 可重试

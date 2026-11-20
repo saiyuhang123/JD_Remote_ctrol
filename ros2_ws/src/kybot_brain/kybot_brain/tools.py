@@ -427,7 +427,7 @@ class ToolExecutor:
         # 机械臂服务 (elite 侧 yolo_grasp.py, 跨机 DDS)
         self._grasp_cli = node.create_client(Trigger, '/yolo_grasp/grasp_hold')
         self._place_cli = node.create_client(Trigger, '/yolo_grasp/place')
-        self._arm_home_cli = node.create_client(Trigger, '/yolo_grasp/home2')
+        self._arm_home_cli = node.create_client(Trigger, '/yolo_grasp/stow')
         self._arm_ready_cli = node.create_client(Trigger, '/yolo_grasp/ready')
         self._arm_open_cli = node.create_client(Trigger, '/yolo_grasp/open')
         self._polish_cli = node.create_client(Trigger, '/elite_polish/run')
@@ -830,7 +830,7 @@ class ToolExecutor:
         error = self._preflight()
         if error:
             return error
-        return self._arm_result(self._arm_home_cli, '/yolo_grasp/home2', '收臂', home=True)[1]
+        return self._arm_result(self._arm_home_cli, '/yolo_grasp/stow', '收臂', home=True)[1]
 
     def _tool_stop_polish(self):
         response = self._call(self._polish_cancel_cli, Trigger.Request(), '/elite_polish/cancel')
@@ -871,7 +871,7 @@ class ToolExecutor:
             error = self._preflight()
             if error:
                 return '组合动作中止于收臂确认: ' + error
-            ok, message = self._arm_result(self._arm_home_cli, '/yolo_grasp/home2', '收臂', home=True)
+            ok, message = self._arm_result(self._arm_home_cli, '/yolo_grasp/stow', '收臂', home=True)
             if not ok:
                 return '组合动作中止于收臂确认: ' + message
             step = '返回出发点'
@@ -1191,7 +1191,7 @@ class ToolExecutor:
         if self._mode == 'polish':
             return self._call_arm(
                 self._polish_home_cli, '/elite_polish/home', '回 Home2')
-        return self._call_arm(self._arm_home_cli, '/yolo_grasp/home2', '收臂')
+        return self._call_arm(self._arm_home_cli, '/yolo_grasp/stow', '收臂')
 
     def _tool_arm_open(self):
         return self._call_arm(self._arm_open_cli, '/yolo_grasp/open', '张手')
@@ -1360,7 +1360,7 @@ class ToolExecutor:
         if res is None:
             return ('%s失败: %s 无应答(机械臂侧 yolo_grasp.py 在运行吗?)'
                     % (action, srv_name))
-        if res.success and srv_name in ('/yolo_grasp/home2', '/elite_polish/home'):
+        if res.success and srv_name in ('/yolo_grasp/stow', '/elite_polish/home'):
             self._arm_stowed = True
             self._arm_confirmed_at = time.monotonic()
         return ('%s成功: %s' % (action, res.message) if res.success

@@ -15,7 +15,7 @@ from test_point_actions import FakeActionNode, make_action_client
 
 
 @pytest.mark.parametrize('action,service,home', [
-    ('grasp', '/yolo_grasp/grasp_hold', '/yolo_grasp/home2'),
+    ('grasp', '/yolo_grasp/grasp_hold', '/yolo_grasp/stow'),
     ('polish', '/elite_polish/run', '/elite_polish/home'),
 ])
 def test_failed_dispatched_action_still_requires_home(action, service, home):
@@ -31,7 +31,7 @@ def test_failed_dispatched_action_still_requires_home(action, service, home):
     node.clients[service].succeed = False
     assert not client.run(action, NS()).success
     assert client._active_action == action
-    with pytest.raises(PatrolError, match='Home2'):
+    with pytest.raises(PatrolError, match='导航收臂位'):
         client.run('polish' if action == 'grasp' else 'grasp', NS())
     client.depart()
     assert node.clients[home].calls == 1
@@ -39,7 +39,7 @@ def test_failed_dispatched_action_still_requires_home(action, service, home):
 
 
 @pytest.mark.parametrize('action,home', [
-    ('grasp', '/yolo_grasp/home2'), ('polish', '/elite_polish/home'),
+    ('grasp', '/yolo_grasp/stow'), ('polish', '/elite_polish/home'),
 ])
 def test_failed_home_keeps_interlock_and_retries(action, home):
     node = FakeActionNode()
@@ -89,7 +89,7 @@ def test_cancel_and_timeout_attempt_real_stop_and_keep_home_required(action, ope
     flags = ControlFlags()
     pending = Future()
     service = '/yolo_grasp/grasp_hold' if action == 'grasp' else '/elite_polish/run'
-    home = '/yolo_grasp/home2' if action == 'grasp' else '/elite_polish/home'
+    home = '/yolo_grasp/stow' if action == 'grasp' else '/elite_polish/home'
 
     def dispatch(_request):
         if operation == 'cancel':
@@ -110,7 +110,7 @@ def test_cancel_and_timeout_attempt_real_stop_and_keep_home_required(action, ope
     with pytest.raises(PatrolError) as error:
         client.depart()
     assert error.value.code == 'ARM_NOT_STOWED'
-    assert node.clients[home].calls == 0, 'Home2 must not race the old workflow'
+    assert node.clients[home].calls == 0, 'Stow must wait for the active workflow'
     pending.set_result(NS(success=True, message='late response'))
     if action == 'grasp':
         with pytest.raises(PatrolError):
@@ -122,7 +122,7 @@ def test_cancel_and_timeout_attempt_real_stop_and_keep_home_required(action, ope
 
 
 @pytest.mark.parametrize('action,home', [
-    ('grasp', '/yolo_grasp/home2'), ('polish', '/elite_polish/home'),
+    ('grasp', '/yolo_grasp/stow'), ('polish', '/elite_polish/home'),
 ])
 def test_home_timeout_keeps_interlock_and_attempts_stop(action, home, monkeypatch):
     node = FakeActionNode()
@@ -201,7 +201,7 @@ def test_home_exception_keeps_interlock_and_reports_arm_not_stowed(phase):
         future.set_exception(RuntimeError('home response failed'))
         return future
 
-    node.clients['/yolo_grasp/home2'].call_async = fail
+    node.clients['/yolo_grasp/stow'].call_async = fail
     with pytest.raises(PatrolError) as error:
         client.depart()
     assert error.value.code == 'ARM_NOT_STOWED'
@@ -217,7 +217,7 @@ def test_engine_must_confirm_final_home_before_success(tmp_path, stowed):
                      route.as_dict(), 1, 1, 1)
     node = FakeActionNode()
     actions = make_action_client(node)
-    node.clients['/yolo_grasp/home2'].succeed = stowed
+    node.clients['/yolo_grasp/stow'].succeed = stowed
     statuses, finishes, errors = [], [], []
 
     def depart(flags):
@@ -234,7 +234,7 @@ def test_engine_must_confirm_final_home_before_success(tmp_path, stowed):
     try:
         result = engine.run()
         assert result.success is stowed
-        assert node.clients['/yolo_grasp/home2'].calls == 1
+        assert node.clients['/yolo_grasp/stow'].calls == 1
         assert finishes == [stowed]
         if not stowed:
             assert errors[0].code == result.error_code == 'ARM_NOT_STOWED'
@@ -284,7 +284,7 @@ def test_return_home_confirms_arm_before_navigation(stowed):
     def depart(flags=None):
         events.append('stow')
         if not stowed:
-            error = PatrolError('ARM_NOT_STOWED', 'Home2 not confirmed')
+            error = PatrolError('ARM_NOT_STOWED', 'Stow not confirmed')
             errors.append(error)
             raise error
 

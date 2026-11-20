@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from kybot_grasp import grasp_controller
+from kybot_grasp import grasp_controller, motion_confirmation
 from kybot_grasp.grasp_controller import YoloGrasp
 from kybot_grasp.grasp_workflow import GraspPhase
 
@@ -11,6 +11,46 @@ from kybot_grasp.grasp_workflow import GraspPhase
 def make_controller(name='two_finger'):
     return YoloGrasp(robot=object(), gripper=SimpleNamespace(name=name),
                      configure_ros=False)
+
+@pytest.fixture(autouse=True)
+def use_temporary_home_poses(tmp_path, monkeypatch):
+    monkeypatch.setattr(grasp_controller, 'HOME_POSES_FILE', tmp_path / 'home_poses.json')
+
+
+@pytest.mark.parametrize('feedback, expected, detail', [
+    ('stopped', True, '已保存观察 Home2'),
+    ('moving', False, '未停稳'),
+    ('stale', False, '反馈缺失或过期'),
+])
+def test_save_home2_only_records_fresh_stopped_joints(monkeypatch, feedback, expected, detail):
+    controller = make_controller('soft_touch')
+    starting_workflow = controller.workflow
+    joints = (0.1, -0.2, -0.3, -0.4, 0.5, 0.6)
+    now = 10.0
+    stamp = 0
+
+    def sleep(duration):
+        nonlocal now, stamp
+        now += duration
+        stamp += 1
+        velocities = (0.1 if feedback == 'moving' else 0.0,) * 6
+        controller.motion_feedback.record(
+            'joints', joints, velocities, stamp, source_age=1.0 if feedback == 'stale' else 0.0)
+
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep)
+    monkeypatch.setattr(grasp_controller, 'time', clock)
+    monkeypatch.setattr(motion_confirmation, 'time', clock)
+    success, message = controller.save_home_pose('home2')
+
+    assert success is expected
+    assert detail in message
+    if expected:
+        assert controller.workflow.home_joints == starting_workflow.home_joints
+        assert controller._observe_pose() == list(joints)
+        assert controller.home_poses.load('soft_touch').home2_joints == joints
+    else:
+        assert controller.workflow == starting_workflow
+        assert not controller.home_poses.path.exists()
 
 
 def test_controller_accepts_business_inputs_without_ros_callbacks():

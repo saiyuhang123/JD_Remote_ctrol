@@ -1,3 +1,4 @@
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
@@ -35,6 +36,32 @@ using std::placeholders::_2;
 unsigned char send_buffer[64] = {0};
 unsigned char recv_buffer[64] = {0};
 serial::Serial ros_ser;//定义串口
+
+namespace {
+
+std::string resolve_gripper_port()
+{
+    namespace fs = std::filesystem;
+    const fs::path alias("/dev/ttyGripper");
+    std::error_code error;
+    if (fs::is_character_file(alias, error))
+        return alias.string();
+
+    // 本车二指转换器也接在 1-2.3.1。按 USB 物理口查找，串口编号可以随枚举变化。
+    fs::directory_iterator device("/sys/bus/usb/devices/1-2.3.1:1.0/tty", error);
+    const fs::directory_iterator end;
+    for (; !error && device != end; device.increment(error))
+    {
+        const auto name = device->path().filename();
+        const auto port = fs::path("/dev") / name;
+        std::error_code port_error;
+        if (name.string().rfind("ttyCH341USB", 0) == 0 && fs::is_character_file(port, port_error))
+            return port.string();
+    }
+    return alias.string();
+}
+
+}  // namespace
 
 class Gripper_control : public rclcpp::Node 
 {
@@ -777,8 +804,7 @@ private:
 int main(int argc, char **argv)
 {
     rclcpp::init(argc, argv);
-    //rclcpp::WallRate loop_rate(10.0);
-    ros_ser.setPort("/dev/ttyGripper");
+    const auto logger = rclcpp::get_logger("Gripper_control");
     ros_ser.setBaudrate(115200);
     serial::Timeout to =serial::Timeout::simpleTimeout(100);
     ros_ser.setTimeout(to);
@@ -786,37 +812,33 @@ int main(int argc, char **argv)
     // 开机/插拔后 USB 串口可能尚未就绪（udev 别名未建好/设备未枚举完），
     // 单次 open 失败会直接退出导致服务永不出现。这里改为最多重试 30 次，每次间隔 1s。
     const int MAX_OPEN_RETRY = 30;
-    bool opened = false;
-    for (int i = 1; i <= MAX_OPEN_RETRY; i++)
+    for (int i = 1; i <= MAX_OPEN_RETRY && rclcpp::ok(); i++)
     {
+        const std::string port = resolve_gripper_port();
         try
         {
-            if (!ros_ser.isOpen())
-            {
-                ros_ser.open();
-            }
+            ros_ser.setPort(port);
+            ros_ser.open();
         }
         catch (const std::exception &e)
         {
-            // 端口未就绪，稍后重试
+            RCLCPP_WARN(logger, "串口 %s 打开失败 (%d/%d): %s",
+                        port.c_str(), i, MAX_OPEN_RETRY, e.what());
         }
         if (ros_ser.isOpen())
         {
-            opened = true;
+            RCLCPP_INFO(logger, "二指夹爪串口已打开: %s", port.c_str());
             break;
         }
-        std::cout << "[gripper] 串口未就绪，1s 后重试 (" << i << "/"
-                  << MAX_OPEN_RETRY << ")" << std::endl;
         std::this_thread::sleep_for(std::chrono::seconds(1));
     }
-    if (opened)
+    if (!ros_ser.isOpen())
     {
-        std::cout<<"serial open success"<<std::endl;
-    }
-    else
-    {
-        std::cout<<"serial unable to open after "<<MAX_OPEN_RETRY
-                 <<" retries"<<std::endl;
+        if (rclcpp::ok())
+        {
+            RCLCPP_ERROR(logger, "二指夹爪串口重试后仍未就绪");
+            rclcpp::shutdown();
+        }
         return -1;
     }
     auto node = std::make_shared<Gripper_control>();

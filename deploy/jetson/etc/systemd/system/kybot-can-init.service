@@ -1,0 +1,11 @@
+[Unit]
+Description=Configure KYBOT chassis and hand CAN interfaces
+After=systemd-udevd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/kybot-can-init
+TimeoutStartSec=20s
+
+[Install]
+WantedBy=multi-user.target

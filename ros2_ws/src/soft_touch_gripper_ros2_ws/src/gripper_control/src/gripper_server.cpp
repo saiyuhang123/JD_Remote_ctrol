@@ -25,6 +25,9 @@
 
 // 事务ID(Transaction ID)按要求忽略，固定填0，不影响设备解析
 
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -32,6 +35,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <sys/socket.h>
@@ -63,6 +67,17 @@ namespace GripperCmd {
   constexpr uint8_t SET_NEGATIVE_PRESSURE      = 5;
   constexpr uint8_t READ_POSITIVE_FEEDBACK     = 6;
   constexpr uint8_t READ_NEGATIVE_FEEDBACK     = 7;
+  constexpr uint8_t PROBE_PRESENCE             = 8;
+}
+
+namespace PresenceProbe {
+  constexpr int RETRY = -2;
+  constexpr int FAULT = -1;
+  constexpr int MAX_IDLE_PRESSURE_KPA = 10;
+  constexpr int MIN_CHANGE_KPA = 5;
+  constexpr int CONFIRM_SAMPLES = 2;
+  constexpr auto DURATION = std::chrono::seconds(1);
+  constexpr auto SAMPLE_INTERVAL = std::chrono::milliseconds(100);
 }
 
 // ============================================================
@@ -101,12 +116,9 @@ public:
       return false;
     }
 
-    // 设置收/发超时 500ms，避免设备异常时阻塞调用线程
-    struct timeval tv;
-    tv.tv_sec = 0;
-    tv.tv_usec = 500000;
-    setsockopt(sockfd_, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sockfd_, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    // 控制盒偶尔要等到 TCP 重传才应答，建连超时与寄存器收发超时分别设置。
+    const struct timeval connectTimeout{2, 500000};
+    setsockopt(sockfd_, SOL_SOCKET, SO_SNDTIMEO, &connectTimeout, sizeof(connectTimeout));
 
     sockaddr_in serverAddr{};
     serverAddr.sin_family = AF_INET;
@@ -114,12 +126,16 @@ public:
     inet_pton(AF_INET, ip.c_str(), &serverAddr.sin_addr);
 
     if (connect(sockfd_, (sockaddr*)&serverAddr, sizeof(serverAddr)) == SOCKET_ERROR) {
+      const int error = errno;
       RCLCPP_ERROR(rclcpp::get_logger("modbus"),
-        "连接服务器失败: %s:%d", ip.c_str(), port);
+        "连接服务器失败: %s:%d (%s)", ip.c_str(), port, std::strerror(error));
       close(sockfd_);
       sockfd_ = INVALID_SOCKET;
       return false;
     }
+    const struct timeval ioTimeout{0, 500000};
+    setsockopt(sockfd_, SOL_SOCKET, SO_RCVTIMEO, &ioTimeout, sizeof(ioTimeout));
+    setsockopt(sockfd_, SOL_SOCKET, SO_SNDTIMEO, &ioTimeout, sizeof(ioTimeout));
     RCLCPP_INFO(rclcpp::get_logger("modbus"),
       "已连接到 %s:%d", ip.c_str(), port);
     return true;
@@ -148,7 +164,7 @@ public:
     frame.push_back((address >> 8) & 0xFF);
     frame.push_back(address & 0xFF);
     frame.push_back(value ? 0xFF : 0x00);
-    frame.push_back(value ? 0x00 : 0x00);
+    frame.push_back(0x00);
     return sendAndRecv(frame);
   }
 
@@ -183,18 +199,14 @@ public:
       return {};
     }
 
-    if (resp.size() < 9) {
-      RCLCPP_ERROR(rclcpp::get_logger("modbus"), "应答报文过短");
-      return {};
-    }
-    uint8_t byteCount = resp[8];
-    if (resp.size() < 9U + byteCount) {
-      RCLCPP_ERROR(rclcpp::get_logger("modbus"), "应答数据不完整");
+    const unsigned int byteCount = 2U * quantity;
+    if (resp.size() != 9U + byteCount || resp[8] != byteCount) {
+      RCLCPP_ERROR(rclcpp::get_logger("modbus"), "保持寄存器应答长度不匹配");
       return {};
     }
 
     std::vector<uint16_t> registers;
-    for (int i = 0; i < byteCount; i += 2) {
+    for (unsigned int i = 0; i < byteCount; i += 2) {
       uint16_t reg = (static_cast<uint16_t>(resp[9 + i]) << 8)
                    |  static_cast<uint16_t>(resp[9 + i + 1]);
       registers.push_back(reg);
@@ -226,13 +238,9 @@ public:
     // [7]    功能码 0x02
     // [8]    字节计数 N
     // [9..]  输入状态 (每字节8路, 低位在前)
-    if (resp.size() < 9) {
-      RCLCPP_ERROR(rclcpp::get_logger("modbus"), "应答报文过短");
-      return {};
-    }
-    uint8_t byteCount = resp[8];
-    if (resp.size() < 9U + byteCount) {
-      RCLCPP_ERROR(rclcpp::get_logger("modbus"), "应答数据不完整");
+    const unsigned int byteCount = (quantity + 7U) / 8U;
+    if (resp.size() != 9U + byteCount || resp[8] != byteCount) {
+      RCLCPP_ERROR(rclcpp::get_logger("modbus"), "离散输入应答长度不匹配");
       return {};
     }
 
@@ -320,8 +328,11 @@ private:
   }
 
   bool sendAndRecv(const std::vector<uint8_t>& frame) {
-    std::vector<uint8_t> dummy;
-    return sendAndRecv(frame, &dummy);
+    std::vector<uint8_t> response;
+    if (!sendAndRecv(frame, &response)) return false;
+    if (response == frame) return true;
+    RCLCPP_ERROR(rclcpp::get_logger("modbus"), "写入应答与请求不匹配");
+    return false;
   }
 
   bool sendAndRecv(const std::vector<uint8_t>& frame,
@@ -334,23 +345,41 @@ private:
 
     printHex("发送", frame);
 
-    int sent = send(sockfd_, (const char*)frame.data(), (int)frame.size(), 0);
-    if (sent == SOCKET_ERROR || sent != (int)frame.size()) {
+    const auto sent = send(sockfd_, frame.data(), frame.size(), MSG_NOSIGNAL);
+    if (sent != static_cast<ssize_t>(frame.size())) {
       RCLCPP_ERROR(rclcpp::get_logger("modbus"), "发送失败");
+      disconnect();
       return false;
     }
 
-    uint8_t buf[256];
-    int recvLen = recv(sockfd_, (char*)buf, sizeof(buf), 0);
-    if (recvLen > 0) {
-      if (response) {
-        response->assign(buf, buf + recvLen);
-      }
-      printHex("接收", std::vector<uint8_t>(buf, buf + recvLen));
-      return true;
+    constexpr size_t headerSize = 6;
+    std::vector<uint8_t> reply(headerSize);
+    if (recv(sockfd_, reply.data(), headerSize, MSG_WAITALL) != headerSize) {
+      RCLCPP_ERROR(rclcpp::get_logger("modbus"), "未收到完整的 Modbus 应答头");
+      disconnect();
+      return false;
     }
-    RCLCPP_ERROR(rclcpp::get_logger("modbus"), "未收到应答");
-    return false;
+    const size_t length = (static_cast<size_t>(reply[4]) << 8) | reply[5];
+    if (length < 3 || length > 254 || reply[0] != frame[0] || reply[1] != frame[1] ||
+        reply[2] != 0 || reply[3] != 0) {
+      RCLCPP_ERROR(rclcpp::get_logger("modbus"), "Modbus 应答头无效");
+      disconnect();
+      return false;
+    }
+    reply.resize(headerSize + length);
+    if (recv(sockfd_, reply.data() + headerSize, length, MSG_WAITALL) !=
+        static_cast<ssize_t>(length)) {
+      RCLCPP_ERROR(rclcpp::get_logger("modbus"), "未收到完整的 Modbus 应答数据");
+      disconnect();
+      return false;
+    }
+    printHex("接收", reply);
+    if (reply[6] != frame[6] || reply[7] != frame[7]) {
+      RCLCPP_ERROR(rclcpp::get_logger("modbus"), "应答站号或功能码与请求不匹配");
+      return false;
+    }
+    response->swap(reply);
+    return true;
   }
 
   void printHex(const std::string& tag, const std::vector<uint8_t>& data) {
@@ -414,7 +443,7 @@ public:
 
     RCLCPP_INFO(this->get_logger(),
       "抓手控制服务已就绪\n"
-      "  服务: /gripper_command (command 0~7)\n"
+      "  服务: /gripper_command (command 0~8)\n"
       "  话题: /gripper_pressure (Float32, kPa)\n"
       "  轮询: %.1f Hz", rate);
   }
@@ -455,18 +484,78 @@ private:
     pressure_info_pub_->publish(info);
   }
 
+  void probePresence(uint8_t slave, GripperCommand::Response& response) {
+    using namespace PresenceProbe;
+    int16_t baseline = 0;
+    bool positive = false, negative = false;
+    if (!client_.readPositiveFeedback(positive, slave) ||
+        !client_.readNegativeFeedback(negative, slave) ||
+        !client_.readPressureInt16(baseline, slave)) {
+      response.message = "试压前未读到控制盒反馈";
+      return;
+    }
+
+    response.result_value = FAULT;
+    if (positive || negative || std::abs(baseline) > MAX_IDLE_PRESSURE_KPA) {
+      response.message = "控制盒仍有气压或阀门反馈，未开始柔触试压";
+      return;
+    }
+    if (!rclcpp::ok()) {
+      response.message = "柔触试压已取消";
+      return;
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + DURATION;
+    const bool started = client_.startNegativePressure(slave);
+    bool feedbackOk = true;
+    int samples = 0, consecutive = 0, maxChange = 0;
+    while (started && rclcpp::ok() && std::chrono::steady_clock::now() < deadline) {
+      int16_t pressure = 0;
+      if (!client_.readPressureInt16(pressure, slave)) {
+        feedbackOk = false;
+        break;
+      }
+      const int change = std::abs(pressure - baseline);
+      maxChange = std::max(maxChange, change);
+      ++samples;
+      consecutive = change >= MIN_CHANGE_KPA ? consecutive + 1 : 0;
+      if (consecutive >= CONFIRM_SAMPLES) break;
+      std::this_thread::sleep_for(SAMPLE_INTERVAL);
+    }
+
+    // 启动回包超时也可能已开阀，服务退出前总是先请求释放。
+    bool released = ensureConnected() && client_.releaseNegativePressure(slave);
+    if (!released) {
+      client_.disconnect();
+      released = ensureConnected() && client_.releaseNegativePressure(slave);
+    }
+    if (!released) {
+      response.message = "柔触试压后负压释放未确认";
+      return;
+    }
+    if (!started || !feedbackOk || samples < CONFIRM_SAMPLES || !rclcpp::ok()) {
+      response.message = "柔触试压未取得完整反馈，已释放负压";
+      return;
+    }
+
+    const bool present = consecutive >= CONFIRM_SAMPLES;
+    response.success = true;
+    response.result_value = present ? 1 : 0;
+    response.message = "柔触试压最大压差 " + std::to_string(maxChange) + " kPa，"
+      + (present ? "已检测到稳定压差" : "未检测到稳定压差");
+  }
+
   void handleCommand(
       const std::shared_ptr<GripperCommand::Request> request,
       std::shared_ptr<GripperCommand::Response> response) {
+    const uint8_t slave = request->slave_id;
+    const uint8_t cmd = request->command;
+    response->result_value = cmd == GripperCmd::PROBE_PRESENCE ? PresenceProbe::RETRY : 0;
     if (!ensureConnected()) {
       response->success = false;
       response->message = "设备未连接";
       return;
     }
-
-    uint8_t slave = request->slave_id;
-    uint8_t cmd = request->command;
-    response->result_value = 0;
 
     switch (cmd) {
       // ---- 写操作 ----
@@ -533,10 +622,14 @@ private:
           : "读取负压反馈失败";
         break;
       }
+      case GripperCmd::PROBE_PRESENCE: {
+        probePresence(slave, *response);
+        break;
+      }
       default: {
         response->success = false;
         response->message = "未知命令: " + std::to_string(cmd)
-          + " (有效值 0~7)";
+          + " (有效值 0~8)";
         break;
       }
     }

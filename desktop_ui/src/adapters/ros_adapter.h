@@ -57,6 +57,7 @@ public:
   void recognize();
   void saveState(const QString &backend, const QString &prefix);
   void armCommand(const QString &command);
+  void saveArmPose(const QString &gripper, const QString &pose);
   void polishCommand(const QString &command);
   void setArmTarget(const QString &target);
   void publishVoicePtt(const QString &command);
