@@ -103,7 +103,7 @@ class SoftTouchGripper(GripperBase):
     @property
     def grasp_offset_world(self) -> np.ndarray:
         # 与二指一致：指尖平面（TCP）对准目标点，不上抬
-        return np.array([0.0, 0.0, 0.0])
+        return np.array([0.02, 0.0, 0.0])
 
     @property
     def tool_length(self) -> float:

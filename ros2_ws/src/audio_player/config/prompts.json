@@ -171,7 +171,7 @@
       "priority": 60,
       "cooldown": 60,
       "ttl": 10,
-      "enabled": true
+      "enabled": false
     },
     "camera_abnormal": {
       "file": "camera_abnormal.wav",

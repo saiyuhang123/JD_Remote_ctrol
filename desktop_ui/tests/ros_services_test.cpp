@@ -60,7 +60,7 @@ private slots:
         c, desktopProfiles().at(0), "/tmp/fastlio/map", true, true, true, "wheel_imu");
     QVERIFY(fastlioNavigation.contains("kybot_fastlio_navigation.launch.py"));
     QCOMPARE(fastlioNavigation.at(2), QString("kybot_nav2"));
-    QVERIFY(fastlioNavigation.contains("odom_source:=wheel_imu"));
+    QVERIFY(fastlioNavigation.contains("odom_source:=lio"));
     const auto fastlioMapping = ProcessManager::launchArguments(
         c, desktopProfiles().at(1), "/tmp/fastlio/map", true, true, true, "lio");
     QVERIFY(fastlioMapping.contains("kybot_fastlio_mapping.launch.py"));

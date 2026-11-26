@@ -34,7 +34,7 @@ robot_patrol:
     # Empty means derive from ROBOT_PROJECT_ROOT (or ~/Remote_ctrol).
     web_map_dir: ""
     # Point inspection actions: PTZ move -> capture -> online vision recognition.
-    # The API key stays in a local file outside git (default /home/jkbot/dshapi).
+    # The API key stays in a local file outside git (default ~/dshapi).
     inspection_image_dir: "~/.local/share/robot_patrol/inspections"
     inspection_service_timeout_sec: 5.0
     inspection_capture_timeout_sec: 15.0
@@ -50,7 +50,7 @@ robot_patrol:
     inspection_shot_angle_tolerance_deg: 0.3
     inspection_shot_zoom_tolerance: 0.15
     inspection_shot_position_tolerance_m: 0.25
-    # Physical motion during a shot uses continuous odom->base_link, not map corrections.
+    # Physical motion during a shot uses the chassis feedback on odom_topic.
     inspection_shot_base_motion_m: 0.05
     inspection_shot_base_motion_deg: 1.0
     inspection_shot_stop_timeout_sec: 1.5

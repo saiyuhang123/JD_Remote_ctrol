@@ -73,21 +73,35 @@ def test_fastlio_mapping_uses_kybot_32_line_config_and_loop_closure(launch_env, 
     assert not any(node.get('name') == 'map_server' for node in nodes)
 
 
-def test_fastlio_navigation_keeps_ekf_and_uses_icp_map_correction(launch_env, tmp_path):
+def test_fastlio_navigation_uses_own_odometry_without_ekf(launch_env, tmp_path):
     pcd = tmp_path/'map.pcd'
     pcd.write_bytes(b'pcd')
     grid = tmp_path/'map.yaml'
     grid.write_text('image: map.pgm\n')
-    args = launch_env | {'pcd_map': str(pcd), 'map': str(grid), 'odom_source': 'wheel_imu'}
+    args = launch_env | {'pcd_map': str(pcd), 'map': str(grid), 'odom_source': 'lio'}
     nodes = kybot.configure_fastlio(context(args), mapping=False)
     names = {node.get('name') for node in nodes}
     assert {'global_map_publisher', 'global_localization', 'transform_fusion', 'map_server'} <= names
     assert 'amcl' not in names
     assert 'lio_odometry' not in names
+    assert 'ekf_filter_node' not in names
+    assert 'ptz_patrol' not in names
     fusion = next(node for node in nodes if node.get('name') == 'transform_fusion')
-    assert fusion['parameters'][1]['odom_source'] == 'wheel_imu'
-    with pytest.raises(ValueError, match='wheel_imu'):
-        kybot.configure_fastlio(context(args | {'odom_source': 'lio'}), mapping=False)
+    assert fusion['parameters'][1]['odom_source'] == 'lio'
+    for name in ('controller_server', 'velocity_smoother'):
+        node = next(node for node in nodes if node.get('name') == name)
+        assert node['parameters'][1]['odom_topic'] == '/Odometry'
+    patrol_nodes = kybot.configure_fastlio(
+        context(args | {'enable_patrol': 'true'}), mapping=False)
+    ptz_nodes = [node for node in patrol_nodes if node.get('name') == 'ptz_patrol']
+    assert len(ptz_nodes) == 1
+    assert ptz_nodes[0]['package'] == 'kybot_nav2'
+    assert ptz_nodes[0]['executable'] == 'ptz_patrol'
+    assert ptz_nodes[0]['parameters'] == [{'enabled': False}]
+    patrol = next(node for node in patrol_nodes if 'include' in node)
+    assert dict(patrol['launch_arguments'])['odom_topic'] == '/odom'
+    with pytest.raises(ValueError, match='FAST-LIO 自身'):
+        kybot.configure_fastlio(context(args | {'odom_source': 'wheel_imu'}), mapping=False)
 
 
 def test_slam_toolbox_mapping_and_amcl_navigation_are_distinct(launch_env, tmp_path):

@@ -93,6 +93,27 @@ def test_failed_grasp_records_failure():
     assert controller.run_state.message == '无目标'
 
 
+def test_grasp_closes_perception_after_missing_enable_confirmation():
+    controller = make_controller('linkerhand')
+    calls = []
+
+    def switch_perception(enabled):
+        calls.append(enabled)
+        return not enabled
+
+    controller._get_backend = lambda: 'yolo'
+    controller._set_perception = switch_perception
+    controller.send_movej = lambda _goal: None
+    controller.wait_motion_done = lambda **_kwargs: True
+    controller.spin = lambda *_args: None
+    controller._wait_target = lambda _timeout: pytest.fail('capture started without enable confirmation')
+
+    success, message = controller.grasp(release_after=False)
+
+    assert not success and '未收到感知开启确认' in message
+    assert calls == [True, False]
+
+
 @pytest.mark.parametrize('guard_status', ['done', 'triggered'])
 def test_two_finger_approaches_along_positive_x(monkeypatch, guard_status):
     controller = make_controller('two_finger')

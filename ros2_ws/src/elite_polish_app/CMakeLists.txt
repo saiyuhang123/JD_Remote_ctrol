@@ -36,7 +36,7 @@ add_executable(elite_joint_trajectory_bridge
 )
 
 ament_target_dependencies(elite_joint_trajectory_bridge
-  rclcpp rclcpp_action trajectory_msgs control_msgs)
+  rclcpp rclcpp_action trajectory_msgs control_msgs std_msgs)
 
 install(TARGETS
   elite_joint_trajectory_bridge
@@ -53,10 +53,12 @@ install(TARGETS
 add_executable(ysURForceAppControl
   src/ysURForceAppNode.cpp
   src/ysURForceAppControl.cpp
+  src/ysPolishSimulation.cpp
 )
+target_compile_features(ysURForceAppControl PRIVATE cxx_std_17)
 
 ament_target_dependencies(ysURForceAppControl
-  rclcpp sensor_msgs geometry_msgs Eigen3 orocos_kdl
+  rclcpp rclcpp_action control_msgs sensor_msgs geometry_msgs Eigen3 orocos_kdl
   trac_ik_lib std_srvs PCL
   trajectory_msgs std_msgs eli_common_interface)
 

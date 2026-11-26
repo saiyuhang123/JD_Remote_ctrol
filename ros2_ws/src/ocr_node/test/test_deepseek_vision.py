@@ -35,6 +35,16 @@ def test_load_legacy_labelled_key_file(tmp_path):
     assert config['model'] == 'deepseek-flash'
 
 
+def test_load_plain_key_file(tmp_path):
+    path = tmp_path / 'dshapi'
+    sample = 'test-key-value-123456789012345'
+    path.write_text(sample + '\n', encoding='utf-8')
+    config = load_vision_config(str(path))
+    assert config['api_key'] == sample
+    assert config['base_url'] == 'https://api.deepseek.com'
+    assert config['model'] == 'deepseek-flash'
+
+
 def api_fixture(monkeypatch,content='仪表读数：-0012.30 V',finish='stop'):
     requests=[]
     payload=dict(model='deepseek-flash',choices=[dict(finish_reason=finish,message=dict(content=content))])

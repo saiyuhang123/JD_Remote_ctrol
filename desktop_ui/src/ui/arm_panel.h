@@ -20,12 +20,19 @@ signals:
 private:
   void refresh();
   void savePose(const QString &pose);
+  void setPolishToolEnabled(bool enabled);
   RosAdapter *ros_;
   bool offline_, controlEnabled_ = false, ready_ = false, conflict_ = false, stopping_ = false;
+  bool armStopPending_ = false;
+  bool polishToolOnPending_ = false, polishToolOffPending_ = false;
   ProcessManager *process_;
   QLabel *status_, *selected_;
+  QLabel *armStopStatus_;
   QLineEdit *target_;
-  QPushButton *start_, *stop_, *setTarget_, *statusButton_, *polishRun_, *polishCancel_, *polishHome_;
+  QPushButton *start_, *stop_, *setTarget_, *statusButton_;
+  QPushButton *polishRun_, *polishSimulate_, *polishCancel_, *polishHome_;
+  QPushButton *polishToolOn_, *polishToolOff_;
+  QPushButton *emergencyStop_;
   QPushButton *saveHome_, *saveHome2_;
   QGroupBox *poseSettings_;
   QLabel *poseStatus_;

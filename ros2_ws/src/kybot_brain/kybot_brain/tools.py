@@ -16,19 +16,18 @@ from geometry_msgs.msg import Twist
 from hk_camera.srv import CapturePicture, GetPTZPose, SetPTZPose
 from nav_msgs.msg import Odometry
 from patrol_interfaces.action import InspectPoint
-from patrol_interfaces.msg import PatrolStatus
+from patrol_interfaces.msg import OperatorHeartbeat, PatrolStatus
 from patrol_interfaces.srv import ControlRun, ListMaps, ListPoints
 from rclpy.action import ActionClient
 from ocr_interfaces.srv import RecognizeText
 from std_msgs.msg import Bool, String
-from std_srvs.srv import SetBool, Trigger
+from std_srvs.srv import Trigger
 from rclpy.qos import qos_profile_sensor_data
 
 from .waypoints import find_waypoint, load_waypoints
 
-# approach 逼近的传感超时 (与 mission_executor 一致)
 ODOM_TIMEOUT_SEC = 0.3
-SCAN_TIMEOUT_SEC = 0.5
+ARM_HOME_STATE_SERVICE = '/yolo_grasp/at_home'
 
 # 任务"空闲/终态"集合, 其余视为执行中
 FREE_STATES = {
@@ -53,18 +52,21 @@ class WaitInterrupted(Exception):
     """等待任务完成期间收到新的用户指令, 中断等待, 交回对话循环."""
 
 
+class NavigationFailed(str):
+    """可播报的导航失败，后续工具不能继续执行。"""
+
+
 ALWAYS_ON_TOOLS = ['select_category', 'stop_now', 'say', 'get_robot_status']
 CATEGORY_INFO = {
-    'query': {'title': '查询', 'description': '查询点位、电量、气体、视觉记录及任务状态。'},
-    'navigate': {'title': '导航', 'description': '前往点位、执行路线、返回、取消任务及底盘逼近后退。'},
+    'query': {'title': '查询', 'description': '查询点位、电量、视觉记录及任务状态。'},
+    'navigate': {'title': '导航', 'description': '前往点位、执行路线、返回、取消任务及手动后退。'},
     'observe': {'title': '观察', 'description': '拍照、识别文字、控制或查询云台及回顾视觉记录。'},
-    'manipulate': {'title': '作业', 'description': '抓放物体、调整机械臂、打磨及开关气体检测。'},
+    'manipulate': {'title': '作业', 'description': '抓放物体、调整机械臂及打磨。'},
 }
 TOOL_CATEGORIES: dict[str, tuple[str, ...]] = {
     'list_waypoints': ('query',),
     'get_battery': ('query',),
     'get_nearby_point': ('query',),
-    'get_gas': ('query',),
     # 视觉事件既用于状态查询，也用于观察回顾；这是唯一允许跨类别的工具。
     'get_recent_detections': ('query', 'observe'),
     'get_mission_status': ('query',),
@@ -73,7 +75,6 @@ TOOL_CATEGORIES: dict[str, tuple[str, ...]] = {
     'run_route': ('navigate',),
     'return_home': ('navigate',),
     'cancel_mission': ('navigate',),
-    'approach': ('navigate',),
     'retreat': ('navigate',),
     'capture_photo': ('observe',),
     'recognize_text': ('observe',),
@@ -90,7 +91,6 @@ TOOL_CATEGORIES: dict[str, tuple[str, ...]] = {
     'pick_and_return': ('manipulate',),
     'polish': ('manipulate',),
     'stop_polish': ('manipulate',),
-    'set_gas_detector': ('manipulate',),
 }
 
 
@@ -118,7 +118,7 @@ TOOL_SCHEMAS = [
         'type': 'function',
         'function': {
             'name': 'goto_waypoint',
-            'description': '让机器人导航到指定名称的点位并执行该点位配置的动作(如拍照/抓取)。只能用 list_waypoints 里存在的点位名。',
+            'description': '按点位预配置执行任务。适用于用户明确要求执行该点配置的拍照、抓取或打磨。只返回启动回执，进度用 get_mission_status 查询。',
             'parameters': {
                 'type': 'object',
                 'properties': {
@@ -132,7 +132,7 @@ TOOL_SCHEMAS = [
         'type': 'function',
         'function': {
             'name': 'run_route',
-            'description': '依次执行多点任务: 按顺序导航到多个点位并执行各点位配置的动作。用于"去点位1拍照抓取后再回来"这类往返/多目标指令(回来也要给白名单里的点位名, 如"出发点")。单点任务用 goto_waypoint。',
+            'description': '按顺序导航到多个白名单点位并执行各点位预配置的动作。用于用户要求执行已配置的多点路线。',
             'parameters': {
                 'type': 'object',
                 'properties': {
@@ -150,7 +150,7 @@ TOOL_SCHEMAS = [
         'type': 'function',
         'function': {
             'name': 'navigate_and_wait',
-            'description': '导航到指定点位并等待真正到达才返回(纯导航, 不执行该点yaml配置的拍照/抓取动作, 那些由你按需单独调用)。返回真实结果: 到达/失败/被取消/超时。',
+            'description': '纯导航到白名单点位，等待导航到达并确认停稳。到点成功后可以按用户要求调用 grasp_target 等作业工具。',
             'parameters': {
                 'type': 'object',
                 'properties': {
@@ -163,28 +163,13 @@ TOOL_SCHEMAS = [
     {
         'type': 'function',
         'function': {
-            'name': 'approach',
-            'description': '底盘慢速直线逼近前方目标(0.1m/s, 前向2D雷达测距, 距障碍约0.7m自动停车, 返回真实前进距离和前方距离)。导航到点位后、抓取前必须调用。',
-            'parameters': {
-                'type': 'object',
-                'properties': {
-                    'distance': {'type': 'number', 'default': 1.5,
-                                 'description': '最长逼近距离(米), 默认1.5, 上限2.0'},
-                },
-                'required': [],
-            },
-        },
-    },
-    {
-        'type': 'function',
-        'function': {
             'name': 'retreat',
-            'description': '底盘慢速直线后退(0.1m/s)。grasp 结束后会自动退回, 一般不用手动调; 用户明确说"后退一点"时用。',
+            'description': '用户明确要求底盘直线后退时使用。用户要求返回出发点或指定点位时使用导航工具。',
             'parameters': {
                 'type': 'object',
                 'properties': {
-                    'distance': {'type': 'number',
-                                 'description': '后退距离(米), 默认退回上次逼近的距离, 上限2.0'},
+                    'distance': {'type': 'number', 'default': 0.5,
+                                 'description': '后退距离，单位米，最大 2 米'},
                 },
                 'required': [],
             },
@@ -194,7 +179,7 @@ TOOL_SCHEMAS = [
         'type': 'function',
         'function': {
             'name': 'grasp',
-            'description': '机械臂在当前位置视觉识别并抓取目标(瓶子等), 抓完自动原路后退到导航位置。返回真实抓取结果, 最长约2分钟。必须在 approach 逼近到位后调用。',
+            'description': '底盘空闲停稳后，机械臂在当前位置视觉识别、抓取并保持夹持。指定目标类别时使用 grasp_target。',
             'parameters': {'type': 'object', 'properties': {}, 'required': []},
         },
     },
@@ -210,7 +195,7 @@ TOOL_SCHEMAS = [
         'type': 'function',
         'function': {
             'name': 'arm_home',
-            'description': '机械臂收拢回 Home2 安全位姿(巡检/移动前的标准收臂动作)。',
+            'description': '机械臂回当前末端的导航收臂位，等待实际到位确认。',
             'parameters': {'type': 'object', 'properties': {}, 'required': []},
         },
     },
@@ -275,13 +260,13 @@ TOOL_SCHEMAS = [
 TOOL_SAFETY = {
     'list_waypoints': 'read', 'goto_waypoint': 'motion',
     'run_route': 'motion', 'navigate_and_wait': 'motion',
-    'approach': 'motion', 'retreat': 'motion',
+    'retreat': 'motion',
     'grasp': 'actuation', 'place': 'actuation', 'arm_home': 'actuation',
     'arm_open': 'actuation', 'arm_ready': 'actuation', 'polish': 'actuation',
     'cancel_mission': 'motion', 'get_mission_status': 'read',
     'capture_photo': 'read',
     'get_robot_status': 'read', 'get_battery': 'read',
-    'get_nearby_point': 'read', 'get_gas': 'read',
+    'get_nearby_point': 'read',
     'get_recent_detections': 'read', 'recognize_text': 'read',
     'get_ptz_pose': 'read', 'look_at': 'read',
     'return_home': 'motion', 'stop_now': 'motion',
@@ -289,7 +274,6 @@ TOOL_SAFETY = {
     'stow_arm': 'actuation', 'stop_polish': 'actuation',
     # 播报不动车：标为 read，任务执行中也能用，且不抢执行锁。
     'pick_and_return': 'actuation', 'say': 'read',
-    'set_gas_detector': 'actuation',
 }
 # 只新增路由工具的只读权限，既有工具分级和执行门禁保持原样。
 TOOL_SAFETY['select_category'] = 'read'
@@ -310,11 +294,10 @@ TOOL_SCHEMAS.extend([
                                      '%s（%s）：%s' % (name, info['title'], info['description'])
                                      for name, info in CATEGORY_INFO.items())}}, ['category']),
     _intent_schema('get_robot_status',
-                   '动作前查询任务、是否空闲、末端、最近收臂确认和气体状态；未知不代表安全，不能代替停稳检查。'),
+                   '动作前查询任务、是否空闲、末端、机械臂收臂反馈和底盘停稳情况。'),
     _intent_schema('get_battery', '询问电量或充电状态时使用；无数据不能推测电量。'),
     _intent_schema('get_nearby_point',
                    '询问当前靠近哪个白名单点位时使用，只返回点名和估算距离；定位或坐标系不明时不能猜。'),
-    _intent_schema('get_gas', '询问最近气体读数时使用；读数有接收时间，旧读数不能当作当前安全证明。'),
     _intent_schema('get_recent_detections',
                    '回顾最近视觉事件摘要时使用，不用于实时目标定位或执行动作。',
                    {'limit': {'type': 'integer', 'default': 5, 'minimum': 1,
@@ -332,12 +315,12 @@ TOOL_SCHEMAS.extend([
     _intent_schema('stop_now',
                    '用户明确要求立即停车或停止时最高优先级调用，任务运行中也可用：置零底盘、触发既有急停/guard并取消任务。急停须人工按既有流程复位，不能用于闲聊。'),
     _intent_schema('grasp_target',
-                   '用户要求抓当前视野目标时使用；先查询状态、确认空闲停稳及收臂，不能在任务执行中抓取。指定类别时先设置并确认目标类别后再抓。',
+                   '任务空闲且底盘停稳后，在当前位置视觉识别并抓取。指定类别时先设置并确认目标类别。',
                    {'target_class': {'type': 'string', 'description': '可选目标类别，如apple；不可传坐标'}}),
     _intent_schema('release_object',
                    '用户要求原地松开或放气时使用，等待真实服务结果；必须先查状态且车已停稳，任务执行中不能用。'),
     _intent_schema('stow_arm',
-                   '移动前或需要收臂时使用，收回Home2并等待success确认；空闲停稳才能执行，无应答不能当作已收回。'),
+                   '空闲停稳时，将机械臂收回当前末端的导航收臂位并等待确认。'),
     _intent_schema('stop_polish',
                    '空闲态下取消独立打磨时使用，仅表示取消请求回执；巡检任务执行中必须用stop_now，不能把受理当成已安全退刀。'),
     _intent_schema('pick_and_return',
@@ -346,9 +329,6 @@ TOOL_SCHEMAS.extend([
     _intent_schema('say',
                    '空闲时按用户要求直接播报文本，最多200字，超长截断并说明；仅确认已提交播报，不保证扬声器已播放。',
                    {'text': {'type': 'string', 'description': '播报内容，最多200字'}}, ['text']),
-    _intent_schema('set_gas_detector',
-                   '用户明确要求开关气体检测时使用；仅空闲时执行，服务受理不等于已有新读数，随后用get_gas或get_robot_status查询。',
-                   {'enabled': {'type': 'boolean', 'description': 'true开启，false关闭'}}, ['enabled']),
 ])
 for _schema in TOOL_SCHEMAS:
     _level = TOOL_SAFETY[_schema['function']['name']]
@@ -356,15 +336,15 @@ for _schema in TOOL_SCHEMAS:
     if _level in ('actuation', 'destructive'):
         _schema['function']['description'] += '任务执行中不能使用，须先停止或等待完成。'
 
-GRIPPER_ONLY_TOOLS = {'approach', 'retreat', 'grasp', 'place',
+GRIPPER_ONLY_TOOLS = {'retreat', 'grasp', 'place',
                       'arm_open', 'arm_ready', 'grasp_target',
                       'release_object', 'pick_and_return'}
 POLISH_ONLY_TOOLS = {'polish', 'stop_polish'}
 MODE_ROUTE_ACTIONS = {
-    'twofinger': {'', 'photo', 'grasp', 'place', 'home2', 'ready'},
-    'softtouch': {'', 'photo', 'grasp', 'place', 'home2', 'ready'},
-    'linkerhand': {'', 'photo', 'grasp', 'place', 'home2', 'ready'},
-    'polish': {'', 'photo', 'polish'},
+    'twofinger': {'', 'none', 'photo', 'grasp'},
+    'softtouch': {'', 'none', 'photo', 'grasp'},
+    'linkerhand': {'', 'none', 'photo', 'grasp'},
+    'polish': {'', 'none', 'photo', 'polish'},
 }
 
 
@@ -391,10 +371,9 @@ class ToolExecutor:
                  arm_timeout_sec=130.0, polish_timeout_sec=1020.0,
                  end_effector_mode='twofinger',
                  interrupt_check=None, set_waiting=None,
-                 odom_provider=None, scan_provider=None, cmd_vel_pub=None,
-                 approach_speed=0.1, approach_stop_distance=0.7,
-                 approach_max_distance=1.5,
-                 audit_file='~/.kybot_brain/audit.jsonl'):
+                 retreat_speed=0.1,
+                 audit_file='~/.kybot_brain/audit.jsonl',
+                 base_odom_topic='/odom'):
         self._node = node
         self._logger = node.get_logger()
         self._waypoints_file = waypoints_file
@@ -407,13 +386,10 @@ class ToolExecutor:
         self._category = None
         self._interrupt_check = interrupt_check or (lambda: False)
         self._set_waiting = set_waiting or (lambda active: None)
-        # approach 逼近用: 传感数据提供方 + 底盘指令发布器
-        self._odom_provider = odom_provider      # callable -> (Odometry, monotonic) | None
-        self._scan_provider = scan_provider      # callable -> (LaserScan, monotonic) | None
-        self._cmd_vel_pub = cmd_vel_pub
-        self._approach_speed = approach_speed
-        self._approach_stop = approach_stop_distance
-        self._approach_max = approach_max_distance
+        self._base_odom_topic = base_odom_topic
+        if not math.isfinite(retreat_speed) or retreat_speed <= 0:
+            raise ValueError('retreat_speed 必须是有效的正数')
+        self._retreat_speed = retreat_speed
         self._audit_file = os.path.expanduser(audit_file)
         os.makedirs(os.path.dirname(self._audit_file), exist_ok=True)
         self._audit_lock = threading.Lock()
@@ -423,11 +399,18 @@ class ToolExecutor:
         self._maps_cli = node.create_client(ListMaps, '/patrol/list_maps')
         self._points_cli = node.create_client(ListPoints, '/patrol/list_points')
         self._owner_session_id = 'kybot_brain'
+        self._operator_task_active = threading.Event()
+        self._operator_lease = threading.Event()
+        self._operator_pub = node.create_publisher(
+            OperatorHeartbeat, '/patrol/operator_heartbeat', 10)
+        self._operator_timer = node.create_timer(0.2, self._publish_operator_heartbeat)
+        self._publish_operator_heartbeat()
         self._capture_cli = node.create_client(CapturePicture, '/hk_camera/capture')
         # 机械臂服务 (elite 侧 yolo_grasp.py, 跨机 DDS)
         self._grasp_cli = node.create_client(Trigger, '/yolo_grasp/grasp_hold')
         self._place_cli = node.create_client(Trigger, '/yolo_grasp/place')
         self._arm_home_cli = node.create_client(Trigger, '/yolo_grasp/stow')
+        self._arm_home_state_cli = node.create_client(Trigger, ARM_HOME_STATE_SERVICE)
         self._arm_ready_cli = node.create_client(Trigger, '/yolo_grasp/ready')
         self._arm_open_cli = node.create_client(Trigger, '/yolo_grasp/open')
         self._polish_cli = node.create_client(Trigger, '/elite_polish/run')
@@ -437,14 +420,11 @@ class ToolExecutor:
         # OCR 识别 (拍照后顺手识别), 结果发 /ocr_feedback 供 UI 显示
         self._ocr_cli = node.create_client(RecognizeText, '/ocr/recognize')
         self._ocr_pub = node.create_publisher(String, '/ocr_feedback', 10)
-        # 抓取硬门: 必须有一次成功的 approach 才允许 grasp; 新导航后复位
-        self._approach_ok = False
-        self._last_approach_dist = 0.0  # 上次逼近前进的距离, grasp 后原路退回用
         self._execution_lock = threading.Lock()
         self._velocity_lock = threading.Lock()
         self._stop_requested = threading.Event()
         self._telemetry_lock = threading.Lock()
-        self._battery = self._gas = self._gas_status = self._filtered_odom = None
+        self._battery = self._base_odom = self._localization_odom = None
         self._detections = deque(maxlen=20)
         self._arm_stowed = None  # 仅保存本工具层收到的真实回执，不能推测启动姿态
         self._arm_confirmed_at = None
@@ -453,18 +433,17 @@ class ToolExecutor:
         self._estop_pub = node.create_publisher(Bool, '/emergency_stop', 10)
         self._say_pub = node.create_publisher(String, '/tts_say', 10)
         self._target_pub = node.create_publisher(String, '/yolo/target_class', 10)
-        self._gas_cli = node.create_client(SetBool, '/gas_detector/set_enabled')
         self._ptz_get_cli = node.create_client(GetPTZPose, '/ptz/get_pose')
         self._ptz_set_cli = node.create_client(SetPTZPose, '/ptz/set_pose')
         self._subscriptions = [
-            node.create_subscription(String, '/gas_detector/data',
-                                     self._on_gas, 10),
-            node.create_subscription(String, '/gas_detector/status',
-                                     self._on_gas_status, 10),
             node.create_subscription(String, '/detection_events',
                                      self._on_detection, 20),
+            node.create_subscription(Odometry, self._base_odom_topic,
+                                     self._on_base_odom, qos_profile_sensor_data),
             node.create_subscription(Odometry, '/odometry/filtered',
-                                     self._on_filtered_odom, qos_profile_sensor_data),
+                                     self._on_localization_odom, qos_profile_sensor_data),
+            node.create_subscription(Odometry, '/Odometry',
+                                     self._on_localization_odom, qos_profile_sensor_data),
             node.create_subscription(Bool, '/emergency_stop',
                                      self._on_estop, 10),
         ]
@@ -490,6 +469,8 @@ class ToolExecutor:
         args = args or {}
         self._logger.info('执行工具 %s, 参数 %s'
                           % (name, json.dumps(args, ensure_ascii=False)))
+        failure = (NavigationFailed if name in (
+            'goto_waypoint', 'navigate_and_wait', 'run_route', 'return_home') else str)
         locked = False
         try:
             level = TOOL_SAFETY.get(name)
@@ -514,25 +495,27 @@ class ToolExecutor:
                     if level != 'read' and name != 'cancel_mission':
                         locked = self._execution_lock.acquire(blocking=False)
                         if not locked:
-                            result = '拒绝执行: 任务执行中，请先停止或等待完成'
+                            result = failure('拒绝执行: 任务执行中，请先停止或等待完成')
                     if level == 'read' or name == 'cancel_mission' or locked:
                         result = handler(**args)
         except WaitInterrupted:
             raise  # 中断等待要传到对话循环, 不能吞
         except TypeError as exc:  # LLM 给了错误参数名
-            result = '工具参数错误: %s' % exc
+            result = failure('工具参数错误: %s' % exc)
         except Exception as exc:  # noqa: BLE001 - 工具失败不能拖垮对话
-            result = '工具执行异常: %s' % exc
+            result = failure('工具执行异常: %s' % exc)
         finally:
             if locked:
                 self._execution_lock.release()
         if not isinstance(result, str):
-            result = '工具失败: 未返回可读的执行结果，不能确认成功'
+            result = failure('工具失败: 未返回可读的执行结果，不能确认成功')
         self._logger.info('工具 %s 结果: %s' % (name, result))
         self._audit(name, args, result)
         return result
 
     def _idle_error(self):
+        if self._operator_task_active.is_set():
+            return '拒绝执行，语音导航任务尚未结束，请等待任务结果'
         status = self._status_provider()
         if status is None:
             return '拒绝执行: 任务状态未知，不能确认空闲，请先查询状态'
@@ -561,12 +544,6 @@ class ToolExecutor:
         with self._telemetry_lock:
             setattr(self, attribute, (value, time.monotonic()))
 
-    def _on_gas(self, message):
-        self._cache_json(message, '_gas')
-
-    def _on_gas_status(self, message):
-        self._cache_json(message, '_gas_status')
-
     def _on_detection(self, message):
         try:
             value = json.loads(message.data)
@@ -585,22 +562,61 @@ class ToolExecutor:
         with self._telemetry_lock:
             self._battery = (message, time.monotonic())
 
-    def _on_filtered_odom(self, message):
+    def _on_localization_odom(self, message):
+        # FAST-LIO 的 /Odometry 含位姿，未填充 twist，不能证明底盘停稳。
+        with self._telemetry_lock:
+            self._localization_odom = (message, time.monotonic())
+
+    def _on_base_odom(self, message):
         now = time.monotonic()
+        stamp = message.header.stamp
+        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
+        source_age = (self._node.get_clock().now().nanoseconds - stamp_ns) / 1e9
         twist = message.twist.twist
         values = (twist.linear.x, twist.linear.y, twist.linear.z,
                   twist.angular.x, twist.angular.y, twist.angular.z)
-        stopped = (all(math.isfinite(v) for v in values)
-                   and math.sqrt(sum(v*v for v in values[:3])) <= 0.03
-                   and math.sqrt(sum(v*v for v in values[3:])) <= 0.05)
         with self._telemetry_lock:
-            previous = self._filtered_odom
+            if (stamp_ns <= 0 or not -0.05 <= source_age <= ODOM_TIMEOUT_SEC
+                    or not all(map(math.isfinite, values))):
+                self._base_odom = None
+                self._stationary_since = None
+                return
+            previous = self._base_odom
+            continuous = previous is not None and now - previous[1] <= ODOM_TIMEOUT_SEC
+            if continuous and stamp_ns <= previous[2]:
+                return
+            self._base_odom = (message, now - max(0.0, source_age), stamp_ns)
+            stopped = (math.hypot(*values[:3]) <= 0.03
+                       and math.hypot(*values[3:]) <= 0.05)
             if not stopped:
                 self._stationary_since = None
-            elif (self._stationary_since is None or previous is None
-                  or now - previous[1] > ODOM_TIMEOUT_SEC):
+            elif self._stationary_since is None or not continuous:
                 self._stationary_since = now
-            self._filtered_odom = (message, now)
+
+    def _get_base_odom(self):
+        with self._telemetry_lock:
+            odom = self._base_odom
+        if odom is None or time.monotonic() - odom[1] > ODOM_TIMEOUT_SEC:
+            return None
+        pose = odom[0].pose.pose
+        q = pose.orientation
+        quaternion = (q.x, q.y, q.z, q.w)
+        if (not all(map(math.isfinite, (pose.position.x, pose.position.y, *quaternion)))
+                or math.hypot(*quaternion) < 1e-9):
+            return None
+        return odom[0]
+
+    def _base_stop_issue(self):
+        with self._telemetry_lock:
+            odom, since = self._base_odom, self._stationary_since
+        now = time.monotonic()
+        if odom is None or now - odom[1] > ODOM_TIMEOUT_SEC:
+            return f'缺少新鲜有效的底盘里程计反馈（{self._base_odom_topic}）'
+        if since is None:
+            return '底盘仍在移动'
+        if now - since < 0.5:
+            return '底盘尚未连续停稳 0.5 秒'
+        return ''
 
     def _on_estop(self, message):
         if message.data:
@@ -609,33 +625,34 @@ class ToolExecutor:
             # 只接受既有人工急停复位链路，不提供 LLM 复位工具。
             self._stop_requested.clear()
 
+    def _query_arm_home(self, interruptible=False):
+        if not self._arm_home_state_cli.service_is_ready():
+            return False, '实时关节反馈服务未就绪（%s）' % ARM_HOME_STATE_SERVICE
+        response = self._call(self._arm_home_state_cli, Trigger.Request(),
+                              ARM_HOME_STATE_SERVICE, timeout=1.5,
+                              interruptible=interruptible)
+        if response is None:
+            return False, '查询实时关节反馈超时'
+        return response.success is True, response.message
+
     def _tool_get_robot_status(self):
         status = self._status_provider()
         idle = (status is not None and status.state in FREE_STATES
-                and not status.active and not self._execution_lock.locked())
+                and not status.active and not self._execution_lock.locked()
+                and not self._operator_task_active.is_set())
         state = STATE_NAMES.get(status.state, '未知') if status is not None else '未知'
         arm = '未知（尚无收臂确认）'
-        if self._arm_stowed is True:
+        if self._mode != 'polish':
+            _, arm = self._query_arm_home()
+        elif self._arm_stowed is True:
             arm = '最近一次收臂已确认（%.1f秒前；当前姿态仍需现场核验）' % (
                 time.monotonic() - self._arm_confirmed_at)
         elif self._arm_stowed is False:
             arm = '未确认收回'
-        with self._telemetry_lock:
-            gas_status = self._gas_status
-            odom, since = self._filtered_odom, self._stationary_since
-        now = time.monotonic()
-        stopped = (odom is not None and now - odom[1] <= ODOM_TIMEOUT_SEC
-                   and since is not None and now - since >= 0.5)
-        gas = '气体检测开关/连接状态未知'
-        if gas_status:
-            value, stamp = gas_status
-            gas = '气体检测%s，连接%s（%.1f秒前）' % (
-                '开启' if value.get('enabled') else '关闭',
-                '正常' if value.get('connected') else '未连接', time.monotonic() - stamp)
-        return '任务状态: %s；是否空闲: %s；末端: %s；机械臂: %s；底盘停稳: %s；急停: %s；%s；%s' % (
+        return '任务状态: %s；是否空闲: %s；末端: %s；机械臂: %s；底盘停稳: %s；急停: %s' % (
             state, ('是' if idle else '未知' if status is None else '否'),
-            self._mode, arm, '已确认' if stopped else '未确认',
-            '保持' if self._stop_requested.is_set() else '未保持', gas, self._tool_get_gas())
+            self._mode, arm, self._base_stop_issue() or '已确认',
+            '保持' if self._stop_requested.is_set() else '未保持')
 
     def _tool_get_battery(self):
         with self._telemetry_lock:
@@ -651,18 +668,6 @@ class ToolExecutor:
         return '电量: %.1f%%；充电状态: %s（状态码%s）；接收于%.1f秒前' % (
             capacity, charging, message.charge_status, time.monotonic() - stamp)
 
-    def _tool_get_gas(self):
-        with self._telemetry_lock:
-            cached = self._gas
-        if cached is None:
-            return '尚未收到气体读数，不能据此判断环境安全'
-        value, stamp = cached
-        return '最近气体读数: 估算值%s %s，原始值%s，状态%s；接收于%.1f秒前；缩放%s' % (
-            value.get('value_scaled', '未知'), value.get('unit', '未知'),
-            value.get('raw_value', '未知'), value.get('state', '未知'),
-            time.monotonic() - stamp,
-            '已验证' if value.get('decimal_scaling_verified') else '未验证')
-
     def _tool_get_recent_detections(self, limit=5):
         limit = max(1, min(20, int(limit)))
         with self._telemetry_lock:
@@ -675,9 +680,9 @@ class ToolExecutor:
 
     def _tool_get_nearby_point(self):
         with self._telemetry_lock:
-            cached = self._filtered_odom
+            cached = self._localization_odom
         if cached is None or time.monotonic() - cached[1] > ODOM_TIMEOUT_SEC:
-            return '最近点查询失败: /odometry/filtered 无新鲜定位数据'
+            return '最近点查询失败: /Odometry 和 /odometry/filtered 均无新鲜定位数据'
         message = cached[0]
         position = message.pose.pose.position
         x, y = position.x, position.y
@@ -779,15 +784,15 @@ class ToolExecutor:
             return error
         if self._stop_requested.is_set():
             return '前置检查失败: 急停未复位，请按既有人工流程确认安全并复位'
-        with self._telemetry_lock:
-            odom, since = self._filtered_odom, self._stationary_since
-        now = time.monotonic()
-        if odom is None or now - odom[1] > ODOM_TIMEOUT_SEC or since is None or now - since < 0.5:
-            return '前置检查失败: 未通过新鲜里程计确认底盘连续停稳，请停车后再试'
-        if require_stowed and (self._arm_stowed is not True
-                               or self._arm_confirmed_at is None
-                               or now - self._arm_confirmed_at > 30.0):
-            return '前置检查失败: 机械臂尚无近期收臂确认，请先调用stow_arm并检查结果'
+        base_issue = self._base_stop_issue()
+        if require_stowed and not base_issue:
+            at_home, detail = self._query_arm_home(interruptible=True)
+            if not at_home:
+                return '前置检查失败: 未通过实时收臂确认，' + detail
+            self._check_interrupt()
+            base_issue = self._base_stop_issue()
+        if base_issue:
+            return '前置检查失败: ' + base_issue
         return ''
 
     def _arm_result(self, client, service, action, home=False):
@@ -800,6 +805,8 @@ class ToolExecutor:
         if home:
             self._arm_stowed = True
             self._arm_confirmed_at = time.monotonic()
+        if action == '抓取' and '夹持结果未知' in response.message:
+            return True, '抓取动作已完成，' + response.message
         return True, '%s成功: %s' % (action, response.message)
 
     def _grasp_target_result(self, target_class=None):
@@ -830,6 +837,9 @@ class ToolExecutor:
         error = self._preflight()
         if error:
             return error
+        if self._mode == 'polish':
+            return self._arm_result(self._polish_home_cli, '/elite_polish/home',
+                                    '回 Home2', home=True)[1]
         return self._arm_result(self._arm_home_cli, '/yolo_grasp/stow', '收臂', home=True)[1]
 
     def _tool_stop_polish(self):
@@ -855,8 +865,9 @@ class ToolExecutor:
     def _tool_return_home(self):
         waypoint = self._home_waypoint()
         if waypoint is None:
-            return '返回失败: 点位白名单中不存在“出发点”，不能猜测其它点位'
-        return self._return_home_result(waypoint)[1]
+            return NavigationFailed('返回失败，点位白名单中不存在“出发点”。')
+        ok, message = self._return_home_result(waypoint)
+        return message if ok else NavigationFailed(message)
 
     def _tool_pick_and_return(self, target_class=None):
         waypoint = self._home_waypoint()
@@ -864,9 +875,9 @@ class ToolExecutor:
             return '组合动作中止于前置检查: 白名单中不存在“出发点”，未抓取'
         step = '抓取'
         try:
-            ok, message = self._grasp_target_result(target_class)
+            ok, grasp_message = self._grasp_target_result(target_class)
             if not ok:
-                return '组合动作中止于抓取: ' + message
+                return '组合动作中止于抓取: ' + grasp_message
             step = '收臂确认'
             error = self._preflight()
             if error:
@@ -876,8 +887,9 @@ class ToolExecutor:
                 return '组合动作中止于收臂确认: ' + message
             step = '返回出发点'
             ok, message = self._return_home_result(waypoint)
-            return ('组合动作已完成: 抓取、收臂及返回均已确认；' if ok
-                    else '组合动作中止于返回出发点: ') + message
+            if not ok:
+                return '组合动作中止于返回出发点: ' + message
+            return f'组合动作已完成。{grasp_message}。已确认收臂并返回出发点。'
         except WaitInterrupted:
             raise
         except Exception as exc:
@@ -891,28 +903,16 @@ class ToolExecutor:
         return ('已提交播报，超出200字的部分已截断（尚无播放完成回执）' if truncated
                 else '已提交播报（尚无播放完成回执）')
 
-    def _tool_set_gas_detector(self, enabled):
-        if not isinstance(enabled, bool):
-            return '参数错误: enabled 必须是布尔值'
-        request = SetBool.Request()
-        request.data = enabled
-        response = self._call(self._gas_cli, request, '/gas_detector/set_enabled')
-        if response is None or response.success is not True:
-            return '气体检测开关失败: %s' % (response.message if response else '服务不可用或超时')
-        return '气体检测%s请求已受理，实际连接/停止状态请查询get_robot_status: %s' % (
-            '开启' if enabled else '关闭', response.message)
-
     def _tool_stop_now(self):
         # 不取作业锁、不检查空闲、不检查用户中断；先停车，再等待取消回执。
         self._stop_requested.set()
-        self._approach_ok = False
         self._arm_stowed = None
         details = []
         for publisher, message, label in (
                 (self._stop_pub, Twist(), '底盘零速'),
                 (self._estop_pub, Bool(data=True), '急停/guard联锁')):
             try:
-                # 与慢速逼近的速度发布互斥，保证最后一条是零速。
+                # 与底盘后退指令互斥，保证最后一条是零速。
                 with self._velocity_lock:
                     publisher.publish(message)
                 details.append(label + '已发布')
@@ -974,20 +974,20 @@ class ToolExecutor:
         wps = self._load()
         wp = find_waypoint(wps, name)
         if wp is None:
-            return ('拒绝执行: "%s" 不在点位白名单中。可用点位: %s'
-                    % (name, '、'.join(w.name for w in wps) or '(空)'))
+            return NavigationFailed('点位“%s”不在白名单中。可用点位有 %s。'
+                                    % (name, '、'.join(w.name for w in wps) or '无'))
         return self._start_mission([wp], '正在前往"%s"' % wp.name)
 
     def _tool_run_route(self, names=None):
         wps = self._load()
         names = [str(n).strip() for n in (names or []) if str(n).strip()]
         if not names:
-            return '参数错误: names 至少需要一个点位名'
+            return NavigationFailed('路线至少需要一个白名单点位。')
         selected = [find_waypoint(wps, n) for n in names]
         bad = [n for n, wp in zip(names, selected) if wp is None]
         if bad:
-            return ('拒绝执行: "%s" 不在点位白名单中。可用点位: %s'
-                    % ('、'.join(bad), '、'.join(w.name for w in wps) or '(空)'))
+            return NavigationFailed('点位“%s”不在白名单中。可用点位有 %s。'
+                                    % ('、'.join(bad), '、'.join(w.name for w in wps) or '无'))
         return self._start_mission(
             selected, '依次前往 %s' % ' → '.join(wp.name for wp in selected))
 
@@ -995,17 +995,18 @@ class ToolExecutor:
         incompatible = [wp.name for wp in selected
                         if wp.action not in MODE_ROUTE_ACTIONS.get(self._mode, {''})]
         if incompatible:
-            return ('拒绝执行: 点位 %s 的预配置动作与当前末端 %s 不兼容'
-                    % ('、'.join(incompatible), self._mode))
+            return NavigationFailed('点位 %s 的预配置动作与当前末端 %s 不兼容。'
+                                    % ('、'.join(incompatible), self._mode))
         status = self._status_provider()
         if status is not None and status.active:
-            return '拒绝执行: 当前有巡航任务进行中，请先取消或等待完成'
+            return NavigationFailed('当前有巡航任务进行中，请等待完成。')
         if len(selected) == 1:
             return self._start_point(selected[0], wait=False)
         for waypoint in selected:
             result = self._start_point(waypoint, wait=True)
-            if not result.success:
-                return '任务中止于 %s: %s' % (waypoint.name, result.message)
+            if isinstance(result, str) or not result.success:
+                detail = result if isinstance(result, str) else result.message
+                return NavigationFailed(f'任务在“{waypoint.name}”中止。{detail}')
         return '任务已完成: ' + desc
 
     def _active_map(self):
@@ -1014,15 +1015,35 @@ class ToolExecutor:
             raise RuntimeError('未确认活跃地图')
         return response.active_map
 
+    def _publish_operator_heartbeat(self):
+        message = OperatorHeartbeat()
+        message.session_id = self._owner_session_id
+        message.client_id = 'kybot_brain'
+        message.enabled = self._operator_lease.is_set()
+        message.stamp = self._node.get_clock().now().to_msg()
+        self._operator_pub.publish(message)
+
+    def _operator_task_begin(self):
+        self._operator_task_active.set()
+        self._operator_lease.set()
+        self._publish_operator_heartbeat()
+
+    def _operator_task_end(self, _future=None):
+        self._operator_lease.clear()
+        self._operator_task_active.clear()
+        self._publish_operator_heartbeat()
+
     def _start_point(self, waypoint, wait=True, pure_nav=False):
+        if self._operator_task_active.is_set():
+            return NavigationFailed('语音导航任务尚未结束，请等待任务结果。')
         mapping = self._active_map()
         goal = InspectPoint.Goal()
         goal.request_id = 'voice_' + uuid.uuid4().hex
         goal.owner_session_id = self._owner_session_id
         goal.map_id = mapping.map_id
         goal.map_revision = mapping.revision
-        goal.point_id = str(getattr(waypoint, 'point_id', '') or '')
-        goal.point_revision = int(getattr(waypoint, 'revision', 0) or 0)
+        goal.point_id = '' if pure_nav else str(getattr(waypoint, 'point_id', '') or '')
+        goal.point_revision = 0 if pure_nav else int(getattr(waypoint, 'revision', 0) or 0)
         pose = waypoint.pose
         goal.x = float(pose.get('x', 0.0))
         goal.y = float(pose.get('y', 0.0))
@@ -1035,7 +1056,7 @@ class ToolExecutor:
                                   1.0 - 2.0 * (qy * qy + qz * qz))
         action = '' if pure_nav else waypoint.action
         goal.action = action
-        if action not in ('', 'photo'):
+        if action in ('grasp', 'polish'):
             self._arm_stowed = None
             self._arm_confirmed_at = None
         goal.inspection_enabled = bool(waypoint.capture and not pure_nav
@@ -1043,20 +1064,72 @@ class ToolExecutor:
         goal.ptz_preset = waypoint.ptz_preset
         goal.recognition_prompt = str(getattr(waypoint, 'recognition_prompt', '') or '')
         if not self._point_action.wait_for_server(timeout_sec=2.0):
-            return '导航服务未就绪'
-        future = self._point_action.send_goal_async(goal)
-        if not self._wait_future(future, 10.0):
-            return '导航目标受理超时'
-        handle = future.result()
-        if not handle.accepted:
-            return '导航目标被拒绝'
-        self._approach_ok = False
+            return NavigationFailed('导航服务未就绪')
         if not wait:
-            return '任务已启动: 前往%s。用 get_mission_status 可查进度。' % waypoint.name
-        result_future = handle.get_result_async()
-        if not self._wait_future(result_future, self._nav_timeout):
-            return '任务等待超时，请用 get_mission_status 查询'
-        return result_future.result().result
+            return self._submit_point_goal(goal, waypoint.name, wait=False)
+        self._set_waiting(True)
+        try:
+            return self._submit_point_goal(goal, waypoint.name, wait=True)
+        finally:
+            self._set_waiting(False)
+
+    def _submit_point_goal(self, goal, name, wait):
+        try:
+            self._operator_task_begin()
+            future = self._point_action.send_goal_async(goal)
+            try:
+                accepted_in_time = self._wait_future(future, 10.0)
+            except WaitInterrupted:
+                self._abandon_pending_point_goal(future)
+                raise
+            if not accepted_in_time:
+                self._abandon_pending_point_goal(future)
+                return NavigationFailed('导航目标受理超时，正在等待取消确认。')
+            handle = future.result()
+            if not handle.accepted:
+                self._operator_task_end()
+                return NavigationFailed('导航目标被拒绝')
+            result_future = handle.get_result_async()
+        except WaitInterrupted:
+            raise
+        except Exception:
+            self._operator_task_end()
+            raise
+        if not wait:
+            result_future.add_done_callback(self._operator_task_end)
+            return '任务已启动，正在前往%s。用 get_mission_status 可查进度。' % name
+        try:
+            if not self._wait_future(result_future, self._nav_timeout):
+                return NavigationFailed('任务等待超时，请查询任务状态。')
+            return result_future.result().result
+        finally:
+            if result_future.done():
+                self._operator_task_end()
+            else:
+                result_future.add_done_callback(self._operator_task_end)
+
+    def _abandon_pending_point_goal(self, future):
+        # 停发允许执行的心跳，收到最终结果前仍占用语音派发。
+        self._operator_lease.clear()
+        self._publish_operator_heartbeat()
+        future.add_done_callback(self._cancel_late_point_goal)
+
+    def _cancel_late_point_goal(self, future):
+        try:
+            handle = future.result()
+            if not handle.accepted:
+                self._operator_task_end()
+                return
+            result_future = handle.get_result_async()
+        except Exception as error:
+            self._logger.warn(f'迟到的导航受理回执处理异常：{error}')
+            self._operator_task_end()
+            return
+        result_future.add_done_callback(self._operator_task_end)
+        try:
+            handle.cancel_goal_async()
+        except Exception as error:
+            self._logger.warn(f'迟到的导航目标取消失败：{error}')
 
     def _wait_future(self, future, timeout):
         deadline = time.monotonic() + timeout
@@ -1140,47 +1213,38 @@ class ToolExecutor:
     def _tool_navigate_and_wait(self, name=''):
         """纯导航 + 等待终态. 不触发点位 yaml 里配置的拍照/action."""
         name = str(name).strip()
-        wp = find_waypoint(self._load(), name)
+        wps = self._load()
+        wp = find_waypoint(wps, name)
         if wp is None:
-            wps = self._load()
-            return ('拒绝执行: "%s" 不在点位白名单中。可用点位: %s'
-                    % (name, '、'.join(w.name for w in wps) or '(空)'))
+            return NavigationFailed('点位“%s”不在白名单中。可用点位有 %s。'
+                                    % (name, '、'.join(w.name for w in wps) or '无'))
         status = self._status_provider()
         if status is not None and status.active:
-            return '拒绝执行: 当前有巡航任务进行中，请先取消或等待完成'
+            return NavigationFailed('当前有巡航任务进行中，请等待完成。')
         result = self._start_point(wp, wait=True, pure_nav=True)
         if isinstance(result, str):
-            return result
-        return ('前往"%s": %s' % (wp.name, result.message))
+            return NavigationFailed(result)
+        if not result.success:
+            detail = result.message or '导航未成功结束'
+            return NavigationFailed(f'前往“{wp.name}”失败。{detail}')
+        return f'已到达“{wp.name}”并确认停稳。'
 
     def _tool_grasp(self):
-        if not self._approach_ok:
-            return ('拒绝抓取: 还没有成功逼近过目标。抓取前必须先调 approach '
-                    '逼近到目标跟前(约0.7m雷达早停), 这是硬约束, 不要跳过。')
-        result = self._call_arm(self._grasp_cli, '/yolo_grasp/grasp_hold', '抓取')
-        # 与 executor 的 grasp 动作一致: 抓完(无论成败)原路退回导航点,
-        # 避免贴着障碍时 Nav2 规划扭来扭去
-        dist = self._last_approach_dist
-        self._approach_ok = False
-        if dist > 0.05:
-            ok_r, info = self._retreat(dist)
-            if ok_r:
-                result += '；已后退 %.2f m 退回导航位置' % info
-            else:
-                result += '；后退失败(%s), 注意车仍贴着目标' % info
-        return result
+        return self._tool_grasp_target()
 
-    def _tool_retreat(self, distance=None):
-        """手动后退: 默认退回上次逼近的距离."""
-        if distance is None:
-            distance = self._last_approach_dist or 0.5
+    def _tool_retreat(self, distance=0.5):
+        """执行用户明确指定的底盘后退。"""
         try:
-            target = max(0.1, min(2.0, float(distance)))
+            target = float(distance)
         except (TypeError, ValueError):
-            return '参数错误: distance 必须是数字(米)'
-        ok, info = self._retreat(target)
+            return '后退距离必须是有效的正数，单位米。'
+        if not math.isfinite(target) or target <= 0:
+            return '后退距离必须是有效的正数，单位米。'
+        error = self._preflight(require_stowed=True)
+        if error:
+            return error
+        ok, info = self._retreat(min(2.0, target))
         if ok:
-            self._approach_ok = False
             return '已后退 %.2f m' % info
         return '后退失败: %s' % info
 
@@ -1188,10 +1252,7 @@ class ToolExecutor:
         return self._call_arm(self._place_cli, '/yolo_grasp/place', '放置')
 
     def _tool_arm_home(self):
-        if self._mode == 'polish':
-            return self._call_arm(
-                self._polish_home_cli, '/elite_polish/home', '回 Home2')
-        return self._call_arm(self._arm_home_cli, '/yolo_grasp/stow', '收臂')
+        return self._tool_stow_arm()
 
     def _tool_arm_open(self):
         return self._call_arm(self._arm_open_cli, '/yolo_grasp/open', '张手')
@@ -1213,132 +1274,50 @@ class ToolExecutor:
         return ('打磨成功: %s' % res.message if res.success
                 else '打磨失败: %s' % res.message)
 
-    def _tool_approach(self, distance=None):
-        """开环慢速直线逼近: 判据复刻 executor 的 driveDistance
-        (±10°前向窗, 0.7m 早停, 0.1m/s, odom/scan 超时保护)."""
-        self._approach_ok = False  # 本次逼近的结果决定能否抓取
-        if self._cmd_vel_pub is None or self._odom_provider is None \
-                or self._scan_provider is None:
-            return '逼近不可用: 底盘传感/指令接口未配置'
-        try:
-            target = float(distance) if distance is not None \
-                else self._approach_max
-        except (TypeError, ValueError):
-            return '参数错误: distance 必须是数字(米)'
-        target = max(0.1, min(2.0, target))  # 硬上限 2m, 防 LLM 乱填
-
-        # 等新鲜里程计 (最多 2s)
-        start = None
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            self._check_interrupt()
-            o = self._odom_provider()
-            if o is not None and time.monotonic() - o[1] <= ODOM_TIMEOUT_SEC:
-                start = o[0].pose.pose
-                break
-            time.sleep(0.05)
-        if start is None:
-            return '逼近中止: 等不到新鲜里程计(/odom 在发布吗?)'
-        sx, sy = start.position.x, start.position.y
-        q = start.orientation
-        start_yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
-                               1.0 - 2.0 * (q.y * q.y + q.z * q.z))
-        cos_yaw, sin_yaw = math.cos(start_yaw), math.sin(start_yaw)
-
-        max_time = target / self._approach_speed + 5.0
-        t0 = time.monotonic()
-        try:
-            while time.monotonic() - t0 < max_time:
-                self._check_interrupt()
-                o = self._odom_provider()
-                if o is None or time.monotonic() - o[1] > ODOM_TIMEOUT_SEC:
-                    self._stop_base()
-                    return '逼近中止: 里程计超时'
-                pos = o[0].pose.pose.position
-                traveled = max(0.0, (pos.x - sx) * cos_yaw
-                               + (pos.y - sy) * sin_yaw)
-                if traveled >= target:
-                    self._stop_base()
-                    return ('前进了 %.2f m(走满设定距离, 雷达未见目标, '
-                            '可能仍离目标较远)' % traveled)
-                s = self._scan_provider()
-                if s is None or time.monotonic() - s[1] > SCAN_TIMEOUT_SEC:
-                    self._stop_base()
-                    return '逼近中止: 雷达数据超时(/scan_fe 在发布吗?)'
-                front = self._front_distance(s[0])
-                if front is not None and front <= self._approach_stop:
-                    self._stop_base()
-                    time.sleep(1.0)  # 停稳后再允许抓取, 防车体晃动影响手眼
-                    self._approach_ok = True
-                    self._last_approach_dist = traveled
-                    return ('逼近完成: 前进 %.2f m, 前方目标距离 %.2f m, 已停车'
-                            % (traveled, front))
-                self._publish_vel(self._approach_speed)
-                time.sleep(0.05)
-            self._stop_base()
-            return '逼近中止: 超时(%.0fs)' % max_time
-        except WaitInterrupted:
-            self._stop_base()  # 中断也必须先停车
-            raise
-
-    @staticmethod
-    def _front_distance(scan):
-        """前向 ±10° 窗口内最近有效距离, 无有效点返回 None."""
-        half = math.radians(10.0)
-        best = None
-        angle = scan.angle_min
-        for r in scan.ranges:
-            if -half <= angle <= half and math.isfinite(r) \
-                    and scan.range_min <= r <= scan.range_max:
-                if best is None or r < best:
-                    best = r
-            angle += scan.angle_increment
-        return best
-
     def _publish_vel(self, vx):
         with self._velocity_lock:
             twist = Twist()
             twist.linear.x = 0.0 if self._stop_requested.is_set() else vx
-            self._cmd_vel_pub.publish(twist)
+            self._stop_pub.publish(twist)
 
-    def _retreat(self, distance):
-        """开环慢速直线后退 (复刻 driveDistance 后退分支: 无雷达早停,
-        纯里程计测距). 返回 (成功与否, 距离或失败原因)."""
-        if self._cmd_vel_pub is None or self._odom_provider is None:
-            return False, '底盘接口未配置'
-        start = None
+    def _wait_base_odom(self):
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             self._check_interrupt()
-            o = self._odom_provider()
-            if o is not None and time.monotonic() - o[1] <= ODOM_TIMEOUT_SEC:
-                start = o[0].pose.pose
-                break
+            odom = self._get_base_odom()
+            if odom is not None:
+                return odom
             time.sleep(0.05)
-        if start is None:
-            return False, '等不到新鲜里程计'
+        return None
+
+    def _retreat(self, distance):
+        """按轮速里程计测量直线后退距离。"""
+        odom = self._wait_base_odom()
+        if odom is None:
+            return False, f'缺少新鲜有效的里程计（{self._base_odom_topic}）'
+        start = odom.pose.pose
         sx, sy = start.position.x, start.position.y
         q = start.orientation
         yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
                          1.0 - 2.0 * (q.y * q.y + q.z * q.z))
         cos_yaw, sin_yaw = math.cos(yaw), math.sin(yaw)
-        max_time = distance / self._approach_speed + 5.0
+        max_time = distance / self._retreat_speed + 5.0
         t0 = time.monotonic()
         try:
             while time.monotonic() - t0 < max_time:
                 self._check_interrupt()
-                o = self._odom_provider()
-                if o is None or time.monotonic() - o[1] > ODOM_TIMEOUT_SEC:
+                odom = self._get_base_odom()
+                if odom is None:
                     self._stop_base()
-                    return False, '里程计超时'
-                pos = o[0].pose.pose.position
+                    return False, f'里程计无效或超时（{self._base_odom_topic}）'
+                pos = odom.pose.pose.position
                 # 后退方向投影取负
                 traveled = max(0.0, -((pos.x - sx) * cos_yaw
                                       + (pos.y - sy) * sin_yaw))
                 if traveled >= distance:
                     self._stop_base()
                     return True, traveled
-                self._publish_vel(-self._approach_speed)
+                self._publish_vel(-self._retreat_speed)
                 time.sleep(0.05)
             self._stop_base()
             return False, '超时'

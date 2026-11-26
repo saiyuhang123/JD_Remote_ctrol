@@ -85,7 +85,7 @@ WORKFLOWS = {
         name='soft_touch', observation_poses=(SOFT_TOUCH_HOME2_JOINTS,),
         alternate_observation_poses=(), home_joints=HOME_JOINTS,
         home2_joints=SOFT_TOUCH_HOME2_JOINTS, joint_space_motion=True,
-        force_dive_total=0.20, lift_before_close=0.006,
+        force_dive_total=0.40, lift_before_close=0.006,
         top_down_reshoot=True, pressure_confirmation=True,
         observation_label='柔触 Home2 观察位姿'),
 }

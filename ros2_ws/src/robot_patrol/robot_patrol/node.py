@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 import json
+import math
 import os
 import threading
 import time
@@ -222,7 +223,8 @@ class PatrolNode(Node):
                                                  callback_group=self._callback_group)
         self._events_pub = self.create_publisher(String, '/patrol/events', 20,
                                                 callback_group=self._callback_group)
-        self.create_subscription(Odometry, str(self.get_parameter("odom_topic").value),
+        odom_topic = str(self.get_parameter("odom_topic").value)
+        self.create_subscription(Odometry, odom_topic,
                                  self._on_odom, qos_profile_sensor_data,
                                  callback_group=self._callback_group)
         # Continuous LIO base pose is optional and only used by recorded roads.
@@ -302,7 +304,7 @@ class PatrolNode(Node):
         self.roads = RoadComponent(self)
         self._inspection_client = InspectionClient(
             self, self._store, callback_group=self._callback_group, pose_provider=self._current_pose,
-            motion_pose_provider=self._current_odom_pose)
+            motion_pose_provider=self._inspection_odom_pose, motion_pose_source=odom_topic)
         self._point_actions = PointActionClient(self, callback_group=self._callback_group)
 
     def _depart_point(self, flags=None):
@@ -986,6 +988,27 @@ class PatrolNode(Node):
         # Continuous LIO odometry, used to anchor a recorded segment while
         # map->odom is being corrected by ICP. See RoadComponent.anchor.
         return lookup_tf_pose(self, self.get_parameter("odom_frame").value, "odom→base_link")
+
+    def _inspection_odom_pose(self):
+        # Use the same chassis feedback as the arrival settle check. The
+        # odom->base_link TF can come from FAST-LIO and drift at standstill.
+        odom, received = self.latest_odom()
+        max_age = float(self.get_parameter("feedback_max_age_sec").value)
+        if odom is None or time.monotonic() - received > max_age:
+            raise PatrolError("INSPECTION_POSE_UNAVAILABLE", "底盘里程计反馈缺失或已过期")
+        stamp = Time.from_msg(odom.header.stamp)
+        age = (self.get_clock().now() - stamp).nanoseconds / 1e9
+        if stamp.nanoseconds <= 0 or age < -0.5 or age > max_age:
+            raise PatrolError("INSPECTION_POSE_UNAVAILABLE", "底盘里程计时间戳无效或已过期")
+        if (odom.header.frame_id != self.get_parameter("odom_frame").value or
+                odom.child_frame_id != self.get_parameter("base_frame").value):
+            raise PatrolError("INSPECTION_POSE_UNAVAILABLE", "底盘里程计坐标系与巡检配置不匹配")
+        pose = odom.pose.pose
+        orientation = pose.orientation
+        norm = math.hypot(orientation.x, orientation.y, orientation.z, orientation.w)
+        if not math.isclose(norm, 1.0, rel_tol=0.01):
+            raise PatrolError("INSPECTION_POSE_UNAVAILABLE", "底盘里程计朝向无效")
+        return (pose.position.x, pose.position.y, quaternion_to_yaw(orientation))
 
     def _on_save_current_point(self, request, response):
         try:

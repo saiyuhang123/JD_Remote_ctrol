@@ -31,7 +31,7 @@ class LinkerHandGripper(GripperBase):
     HAND_CAGE_POSE = [180.0, 25.0, 180.0, 180.0, 180.0, 180.0]  # 半闭合成笼（不发力）
     # 食指和中指采用本机右手空载闭合后停稳的位置。
     HAND_CLOSE_POSE = [0.0, 5.0, 79.0, 67.0, 50.0, 50.0]
-    CLOSE_POSITION_TOLERANCE = 100.0
+    CLOSE_POSITION_TOLERANCE = 200.0
 
     def __init__(self, robot_node, speed: int = 40, torque: int = 30,
                  feedback_max_age: float = 1.0, confirm_timeout: float = 8.0,

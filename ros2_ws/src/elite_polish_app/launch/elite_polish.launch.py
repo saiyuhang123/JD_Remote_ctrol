@@ -57,7 +57,7 @@ def generate_launch_description():
             package='elite_polish_app',
             executable='ysCamera3DSolver',
             name='ysCamera3DSolver',
-            output='screen',
+            output='both',
             parameters=[params_file],
             remappings=[('/camera/camera/depth/color/points', '/camera/depth_registered/points')],
         ),
@@ -68,7 +68,7 @@ def generate_launch_description():
             package='elite_polish_app',
             executable='depth_board_detect_node.py',
             name='depth_board_detect_node',
-            output='screen',
+            output='both',
             parameters=[params_file],
         ),
 

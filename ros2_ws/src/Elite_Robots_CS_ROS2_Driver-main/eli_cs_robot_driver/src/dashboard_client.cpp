@@ -21,7 +21,11 @@ int8_t toRosTaskStatus(const ELITE::TaskStatus sdk_status) {
 }
 }  // namespace
 
-DashboardClient::DashboardClient(const rclcpp::NodeOptions& options) : Node("dashboard_client", options) {
+DashboardClient::DashboardClient(const rclcpp::NodeOptions& options,
+                                 std::shared_ptr<std::atomic_bool> arm_stop_latched)
+    : Node("dashboard_client", options),
+      arm_stop_latched_(arm_stop_latched ? std::move(arm_stop_latched)
+                                        : std::make_shared<std::atomic_bool>(false)) {
     this->declare_parameter<std::string>("robot_ip", "192.168.51.244");
 
     bool is_connect_success = false;
@@ -40,9 +44,29 @@ DashboardClient::DashboardClient(const rclcpp::NodeOptions& options) : Node("das
 
     power_on_service_ = createTriggerService("~/power_on", [&]() -> bool { return client_.powerOn(); });
     power_off_service_ = createTriggerService("~/power_off", [&]() -> bool { return client_.powerOff(); });
-    play_service_ = createTriggerService("~/play", [&]() -> bool { return client_.playProgram(); });
+    play_service_ = createTriggerService("~/play", [&]() -> bool {
+        return !arm_stop_latched_->load() && client_.playProgram();
+    });
     pause_service_ = createTriggerService("~/pause", [&]() -> bool { return client_.pauseProgram(); });
     stop_service_ = createTriggerService("~/stop", [&]() -> bool { return client_.stopProgram(); });
+    arm_stop_state_ = create_publisher<std_msgs::msg::Bool>(
+        "/elite_arm/emergency_stopped", rclcpp::QoS(1).transient_local());
+    arm_stop_state_->publish(std_msgs::msg::Bool().set__data(arm_stop_latched_->load()));
+    arm_emergency_stop_service_ = create_service<std_srvs::srv::Trigger>(
+        "/elite_arm/emergency_stop",
+        [this](std_srvs::srv::Trigger::Request::SharedPtr,
+               std_srvs::srv::Trigger::Response::SharedPtr response) {
+            arm_stop_latched_->store(true);
+            arm_stop_state_->publish(std_msgs::msg::Bool().set__data(true));
+            try {
+                response->success = client_.stopProgram();
+                response->message = response->success
+                    ? "机械臂控制器已确认停止任务，软件急停保持中"
+                    : "软件急停已锁定，机械臂控制器未确认停止";
+            } catch (const std::exception &error) {
+                response->message = std::string("软件急停已锁定，控制器停止请求失败。") + error.what();
+            }
+        });
     brake_release_service_ = createTriggerService("~/brake_release", [&]() -> bool { return client_.brakeRelease(); });
     shutdown_service_ = createTriggerService("~/shutdown", [&]()->bool{ client_.shutdown(); return true; });
     reboot_service_ = createTriggerService("~/reboot", [&]()->bool{ client_.reboot(); return true; });

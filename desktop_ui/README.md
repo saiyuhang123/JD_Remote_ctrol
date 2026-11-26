@@ -128,7 +128,7 @@ RViz 退出时会先停止显示更新，并保留当前显示插件库直到 RO
 | 本地进程管理 | [process_manager.cpp](src/runtime/process_manager.cpp)、[managed_process.py](scripts/managed_process.py) | 组合原 ROS2 启动入口及参数，加载环境；按明确身份替换本机旧实例，使用启动/运行锁防并发，管理完整进程树并转发启动日志 |
 | 地图保存流程 | [map_saver.cpp](src/runtime/map_saver.cpp) | 按建图后端组织状态保存与栅格导出，管理超时、保存中状态和产物检查 |
 | 本地地图编辑器 | [src/map_editor](src/map_editor/)、[map_editor_dialog.cpp](src/ui/map_editor_dialog.cpp)、[map_canvas.cpp](src/ui/widgets/map_canvas.cpp) | 独立的 PGM/YAML 文档模型、三态笔刷与直线编辑、撤销/重做、坐标换算、备份及版本化另存；不链接 ROS 或业务后端 |
-| FAST-LIO 栅格导出 | [export_fastlio_map.py](scripts/export_fastlio_map.py)、[切片参数](config/fastlio_map_export.yaml) | 独立进程完成 PCD 高度过滤、二维投影与 Nav2 PGM/YAML 保存；独立话题避免串图，失败保留旧栅格 |
+| FAST-LIO 栅格导出 | [export_fastlio_map.py](scripts/export_fastlio_map.py)、[切片参数](config/fastlio_map_export.yaml) | 独立进程完成 PCD 高度过滤、二维投影与 Nav2 PGM/YAML 保存；独立话题避免串图，近乎空图拒绝覆盖，失败保留旧栅格 |
 | 配置与模式定义 | [config.cpp](src/runtime/config.cpp)、[desktop.json](config/desktop.json) | 管理连接地址、话题、限幅、超时、六种模式及其坐标系和启动入口 |
 | 程序入口与离线运行 | [main.cpp](src/main.cpp) | Qt/ROS2 初始化与退出、命令行参数、隔离模式、自动检查、定时退出和截图结果输出 |
 | 迁移资源与第三方控件 | [resources](resources/)、[third_party/dockWidget](third_party/dockWidget/)、[NOTICE.md](NOTICE.md) | 保存迁移的图标、媒体与停靠控件，保留来源及许可说明 |
@@ -214,11 +214,11 @@ LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a -s '-screen 0 1600x1100x24 +extension GLX +r
 | 所选模式 | 显示的里程计来源 | 是否可修改 |
 |---|---|---|
 | FAST-LIO 三维建图 | `lio`（雷达 + IMU） | 固定 |
-| FAST-LIO 定位 / Nav2 导航 | `lio`、`wheel` 或 `wheel_imu` | 启动前可选；运行或保存中锁定 |
+| FAST-LIO 定位 / Nav2 导航 | KYBOT 固定 `lio`；JD03 可选 `lio`、`wheel` 或 `wheel_imu` | KYBOT 不启动 EKF；JD03 启动前可选，运行或保存中锁定 |
 | SLAM Toolbox 建图 / AMCL 定位导航 | `wheel_imu`（底盘 + IMU 融合） | 固定 |
 | Cartographer 建图 / 定位导航 | `wheel_imu`（底盘 + IMU 融合） | 固定 |
 
-FAST-LIO 导航初始仍为 `lio`；本次打开界面后手动选过的来源，在切换其他模式再回来时会保留，固定模式不会覆盖该选择。选择 `wheel` 或 `wheel_imu` 不会关闭 FAST-LIO + ICP 地图定位。该选项只控制由界面启动的新流程，连接已有系统时不会修改后台里程计。
+KYBOT 的 FAST-LIO 定位导航固定为 `lio`：由 `transform_fusion` 根据 FAST-LIO `/Odometry` 发布 `odom → base_link`，Nav2 与巡检订阅 `/Odometry`，不会启动或依赖 EKF。JD03 的 FAST-LIO 导航初始为 `lio`，手动选过的来源在切换其他模式再回来时保留；选择 `wheel` 或 `wheel_imu` 不会关闭 FAST-LIO + ICP 地图定位。该选项只控制由界面启动的新流程，连接已有系统时不会修改后台里程计。
 
 - FAST-LIO 建图使用 `lio_odom`。
 - 定位导航及二维建图使用 `map`。
@@ -246,7 +246,7 @@ AMCL 独立显示配置包含 `/amcl_pose` 位姿及 `/particle_cloud` 粒子云
 ## FAST-LIO 本地启动顺序
 
 1. 选择“FAST-LIO 定位 / Nav2 导航”，地图前缀填写 `/home/jkbot/Remote_ctrol/maps/fastlio/map`。
-2. 勾选“由界面启动与管理所选流程”，按实际需要启用雷达/IMU、底盘驱动与控制桥，里程计选择 `wheel_imu`；已有管线则直接连接观察，不重复启动。
+2. 勾选“由界面启动与管理所选流程”，按实际需要启用雷达/IMU、底盘驱动与控制桥；KYBOT 里程计固定为 `lio`，使用 FAST-LIO 自身 TF，不启动 EKF。已有管线则直接连接观察，不重复启动。
 3. 启动后勾选“启用操作”，用“点选初始位姿”标出车辆实际位置和朝向。初始定位前 Nav2 等待 `map` TF 属于等待初始化。
 4. 等待日志出现 `Initial global localization succeeded.`、车辆位置有效及 Nav2 激活完成，再点击“解除急停”，然后点选目标。
 
@@ -293,7 +293,7 @@ FAST-LIO 的 PCD 先写入同目录临时文件，成功后再替换目标文件
 
 FAST-LIO 建图模式点击“保存当前建图产物”后，默认得到 `maps/fastlio/map.pcd`、`map.pgm` 和 `map.yaml`。PGM/YAML 来自本次保存的 PCD，不订阅机器人正在使用的 `/map` 或其他工具的 `/projected_map`；每次导出都创建独立命名空间和话题，完成或失败后清理本次导出进程。先在同目录的临时目录生成并检查栅格，再替换目标文件；切片失败时保留新 PCD 和原有 PGM/YAML，并在日志说明失败。
 
-参数位于 [config/fastlio_map_export.yaml](config/fastlio_map_export.yaml)：默认高度 `-0.10～2.0 m`、分辨率 `0.05 m`、半径过滤 `0.2 m / 6 邻点`、导出超时 `180 s`，修改后下次保存生效。高度按 PCD 坐标系解释，与现有手动切片命令一致；不额外平移/旋转，也不自动调用 `clean_map.py` 修改像素。保存 YAML 时使用投影消息的完整原点及分辨率，避免当前 Nav2 存图工具截短原点小数导致偏移。切片复用已构建的 `pcd2pgm` 和 `nav2_map_server`，需要 ROS2 Python 的 `rclpy/nav_msgs/ament_index_python` 及 `python3-yaml`。保存过程在后台执行，界面日志依次报告 PCD、切片和栅格保存结果。
+参数位于 [config/fastlio_map_export.yaml](config/fastlio_map_export.yaml)：默认高度 `0.10～2.5 m`、分辨率 `0.05 m`、半径过滤 `0.2 m / 2 邻点`、至少 `100` 个有效障碍栅格、导出超时 `180 s`，修改后下次保存生效。高度按 PCD 坐标系解释，与现有手动切片命令一致；不额外平移/旋转，也不自动调用 `clean_map.py` 修改像素。保存 YAML 时使用投影消息的完整原点及分辨率，避免当前 Nav2 存图工具截短原点小数导致偏移。有效障碍栅格低于下限时拒绝生成近乎空白的导航地图并保留旧 PGM/YAML。切片复用已构建的 `pcd2pgm` 和 `nav2_map_server`，需要 ROS2 Python 的 `rclpy/nav_msgs/ament_index_python` 及 `python3-yaml`。保存过程在后台执行，界面日志依次报告 PCD、切片、有效障碍栅格和栅格保存结果。
 
 ## 本地地图编辑
 

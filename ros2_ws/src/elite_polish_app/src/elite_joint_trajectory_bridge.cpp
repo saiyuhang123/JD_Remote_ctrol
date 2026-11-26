@@ -2,6 +2,7 @@
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <trajectory_msgs/msg/joint_trajectory.hpp>
 #include <control_msgs/action/follow_joint_trajectory.hpp>
+#include <std_msgs/msg/bool.hpp>
 
 class EliteJointTrajectoryBridge : public rclcpp::Node
 {
@@ -20,6 +21,13 @@ public:
     // Action client to Elite's scaled_joint_trajectory_controller
     action_client_ = rclcpp_action::create_client<FollowJT>(
       this, "/scaled_joint_trajectory_controller/follow_joint_trajectory");
+    arm_stop_sub_ = create_subscription<std_msgs::msg::Bool>(
+      "/elite_arm/emergency_stopped", rclcpp::QoS(1).transient_local(),
+      [this](const std_msgs::msg::Bool &message) {
+        if (!message.data) return;
+        arm_stop_latched_ = true;
+        if (action_client_->action_server_is_ready()) action_client_->async_cancel_all_goals();
+      });
 
     RCLCPP_INFO(this->get_logger(),
       "Bridge ready: /YsUR_driver/joint_trajectory -> "
@@ -29,6 +37,7 @@ public:
 private:
   void trajectoryCallback(const trajectory_msgs::msg::JointTrajectory::SharedPtr msg)
   {
+    if (arm_stop_latched_) return;
     const bool is_contact_approach = msg->header.frame_id == "contact_approach";
 
     // 402 接近阶段发布的是一个个必须完整执行的 1 mm 小步。若前一步尚未结束，
@@ -57,6 +66,10 @@ private:
     // goal 被拒绝（如 time_from_start 非递增、关节名不匹配）时必须可见，否则表现为"不动且无报错"
     send_goal_options.goal_response_callback =
       [this, is_contact_approach](const GoalHandleFollowJT::SharedPtr & goal_handle) {
+        if (arm_stop_latched_ && goal_handle) {
+          action_client_->async_cancel_goal(goal_handle);
+          return;
+        }
         if (!goal_handle) {
           RCLCPP_ERROR(this->get_logger(), "Trajectory goal was REJECTED by controller");
           if (is_contact_approach) {
@@ -99,7 +112,9 @@ private:
   }
 
   rclcpp::Subscription<trajectory_msgs::msg::JointTrajectory>::SharedPtr trajectory_sub_;
+  rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr arm_stop_sub_;
   rclcpp_action::Client<FollowJT>::SharedPtr action_client_;
+  bool arm_stop_latched_ = false;
   bool contact_approach_goal_active_ = false;
 };
 

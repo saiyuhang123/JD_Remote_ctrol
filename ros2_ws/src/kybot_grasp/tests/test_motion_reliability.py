@@ -126,8 +126,9 @@ class MotionReliabilityTests(unittest.TestCase):
     def test_no_target_is_explicit_weak_confirmation(self):
         self.assertEqual(self.settle(motion.MotionCheck(self.feedback)), 'stable_only')
         cls = business_class('grasp_controller.py', 'YoloGrasp', self.clock,
-                             methods={'wait_motion_done'})
+                             methods={'wait_motion_done', '_check_arm_stop'})
         controller = cls.__new__(cls)
+        controller.ros = None
         controller.motion_feedback = self.feedback
 
         def feed():
@@ -276,14 +277,18 @@ class MotionReliabilityTests(unittest.TestCase):
         self.assertIs(gripper.close(), True)
         self.assertEqual(goals[-1], (0.0, 5.0, 79.0, 67.0, 50.0, 50.0))
 
-        self.clock.on_sleep = lambda: feedback([7.0, 4.0, 179.0, 67.0, 50.0, 50.0])
+        tolerance = gripper.CLOSE_POSITION_TOLERANCE
+        close_edge = list(gripper.HAND_CLOSE_POSE)
+        close_edge[0] += tolerance
+        self.clock.on_sleep = lambda: feedback(close_edge)
         self.assertIs(gripper.close(), True)
 
-        wrong_pose = [7.0, 4.0, 180.0, 67.0, 50.0, 50.0]
+        wrong_pose = close_edge.copy()
+        wrong_pose[0] += 1.0
         self.clock.on_sleep = lambda: feedback(wrong_pose)
         self.assertIs(gripper.close(), False)
         self.assertIn(f'最后反馈 {wrong_pose}', gripper.last_error)
-        self.assertIn('容差 ±100', gripper.last_error)
+        self.assertIn(f'容差 ±{tolerance:g}', gripper.last_error)
 
         self.clock.on_sleep = lambda: feedback([244.0, 254.0, 254.0, 254.0, 254.0, 254.0])
         self.assertIs(gripper.open(), False)

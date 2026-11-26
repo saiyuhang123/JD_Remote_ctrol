@@ -2,19 +2,26 @@
 #define ysUR_ForceAppControl_HPP
 
 #include <chrono>
+#include <cstdint>
 #include <vector>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include "rclcpp/rclcpp.hpp"
 #include "geometry_msgs/msg/wrench_stamped.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
 #include "trajectory_msgs/msg/joint_trajectory.hpp"
+#include "std_msgs/msg/bool.hpp"
 #include "std_msgs/msg/int32.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "std_srvs/srv/set_bool.hpp"
+#include "std_srvs/srv/trigger.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
+#include "eli_common_interface/msg/io_state.hpp"
 #include "eli_common_interface/srv/force_mode.hpp"
 #include "eli_common_interface/srv/set_io.hpp"
+#include <control_msgs/action/follow_joint_trajectory.hpp>
+#include <rclcpp_action/rclcpp_action.hpp>
 
 #include <Eigen/Geometry>
 #include <kdl/chainfksolverpos_recursive.hpp>
@@ -31,6 +38,7 @@ namespace elite_robot {
                 DO_AGV_GO_POLISH = 2,
                 DO_CAMERA_VISION_JOB = 3,
                 DO_CURVE_POLISHING = 4,
+                SIMULATE_POLISHING = 6,
                 NOTHING = 99
             };
 
@@ -47,7 +55,15 @@ namespace elite_robot {
             bool initDataQ();
 
         private:
+            enum class TaughtPose { Home, Observation };
+            void restoreTaughtPose(TaughtPose pose);
+            void applyTaughtPose(TaughtPose pose, const std::vector<double> &radians);
+            void saveTaughtPose(TaughtPose pose, std_srvs::srv::Trigger::Response &response);
+            void updateTaughtPoseFeedback(std::int64_t stamp);
+            bool freshJointStamp(std::int64_t stamp) const;
+
             void timer_callback();
+            void emergencyStop(const std_msgs::msg::Bool &message);
             void subCommandStateCB(const std_msgs::msg::Int32 cmd);
             void ys_subJointStateCB(const sensor_msgs::msg::JointState state);
             void ys_subWrenchCB(const geometry_msgs::msg::WrenchStamped msg);
@@ -73,6 +89,24 @@ namespace elite_robot {
             void vision_WaitCaptureMoveDone();
             void vision_SendVisionCmd();
             void vision_WaitVisionSolverDone();
+
+            using FollowTrajectory = control_msgs::action::FollowJointTrajectory;
+            using TrajectoryHandle = rclcpp_action::ClientGoalHandle<FollowTrajectory>;
+            enum class SimulationStep { ToolOff, Observation, Vision, PlanSweep, Sweep, Stop, ReturnHome };
+            void startSimulation();
+            void simulatePolishing();
+            void receiveSimulationVision(const geometry_msgs::msg::PoseStamped &result);
+            void planSimulationSweep();
+            void cancelSimulation();
+            void stopSimulationMotion();
+            void cancelSimulationGoal();
+            void returnSimulationHome();
+            void finishSimulation(int32_t code, const std::string &detail);
+            bool simulationFeedbackReady() const;
+            bool appendSimulationPoint(trajectory_msgs::msg::JointTrajectory &trajectory,
+              const KDL::JntArray &previous, const KDL::JntArray &target, double seconds) const;
+            bool sendSimulationTrajectory(trajectory_msgs::msg::JointTrajectory trajectory,
+              SimulationStep step);
 
             void doForcePolishing();
             void polish_goPolishBase();
@@ -104,17 +138,55 @@ namespace elite_robot {
 
             void ysPolishTool_Open();
             void ysPolishTool_Close();
+            using ToolSwitch = std_srvs::srv::SetBool;
+            struct ManualToolSwitch {
+                std::shared_ptr<rmw_request_id_t> request;
+                bool enabled;
+                std::chrono::steady_clock::time_point started;
+            };
+            void requestManualToolSwitch(bool enabled, std::shared_ptr<rmw_request_id_t> request = {});
+            void checkManualToolSwitch();
+            void finishManualToolSwitch(bool success, const std::string &detail);
+            void replyManualToolSwitch(const std::shared_ptr<rmw_request_id_t> &request,
+              bool success, const std::string &detail);
         private:
             //app
             int app_cmd_;
             int sub_step_;
             bool polish_failed_ = false;
             bool polish_cancelled_ = false;
+            bool arm_stop_latched_ = false;
+            bool simulation_fault_latched_ = false;
+            double simulation_clearance_ = 0.05;
+            SimulationStep simulation_step_ = SimulationStep::ToolOff;
+            std::chrono::steady_clock::time_point simulation_deadline_;
+            rclcpp::Time simulation_vision_stamp_;
+            bool simulation_plane_valid_ = false;
+            KDL::Frame simulation_surface_frame_;
+            bool simulation_goal_pending_ = false;
+            bool simulation_goal_succeeded_ = false;
+            bool simulation_return_attempted_ = false;
+            rclcpp_action::Client<FollowTrajectory>::SharedPtr simulation_client_;
+            TrajectoryHandle::SharedPtr simulation_goal_;
+            KDL::JntArray simulation_goal_target_;
+            trajectory_msgs::msg::JointTrajectory simulation_path_;
+            KDL::JntArray simulation_last_q_;
+            std::size_t simulation_path_index_ = 0;
+            int simulation_ik_attempts_ = 0;
+            rclcpp::Subscription<std_msgs::msg::Bool>::SharedPtr arm_stop_sub_;
             std::string polish_result_detail_;
             std::mutex ys_mutex_;
             KDL::JntArray ys_home_q_;
             KDL::JntArray ys_cameraCapture_q_;
             KDL::JntArray ys_polishBase_q_;
+            std::string taught_pose_directory_;
+            rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_home_service_;
+            rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr save_observation_service_;
+            KDL::JntArray taught_feedback_q_;
+            std::int64_t taught_feedback_stamp_ = 0;
+            std::chrono::steady_clock::time_point taught_feedback_received_;
+            std::chrono::steady_clock::time_point taught_stable_since_;
+            int taught_stable_frames_ = 0;
             int speed_level_;//1,2,3,4
 
             //force control
@@ -258,6 +330,12 @@ namespace elite_robot {
             bool polish_tool_close_pending_ = false;
             bool polish_tool_close_done_ = false;
             bool polish_tool_close_ok_ = false;
+            std::uint64_t polish_tool_io_sequence_ = 0;
+            std::optional<ManualToolSwitch> manual_tool_switch_;
+            bool manual_tool_needs_off_ = false;
+            bool polish_tool_output_ = false;
+            std::chrono::steady_clock::time_point polish_tool_feedback_time_{};
+            std::chrono::steady_clock::time_point polish_tool_io_ack_time_{};
             std::chrono::steady_clock::time_point polish_tool_close_request_start_;
             std::chrono::steady_clock::time_point polish_tool_open_request_start_;
             std::chrono::steady_clock::time_point polish_tool_spinup_start_;
@@ -341,6 +419,8 @@ namespace elite_robot {
             rclcpp::Subscription<geometry_msgs::msg::PoseStamped>::SharedPtr vision_pose_sub_; 
             rclcpp::Client<eli_common_interface::srv::ForceMode>::SharedPtr force_mode_client_;
             rclcpp::Client<eli_common_interface::srv::SetIO>::SharedPtr polish_tool_io_client_;
+            rclcpp::Subscription<eli_common_interface::msg::IOState>::SharedPtr polish_tool_feedback_sub_;
+            rclcpp::Service<ToolSwitch>::SharedPtr manual_tool_service_;
             //agv
             rclcpp::Publisher<std_msgs::msg::String>::SharedPtr agv_cmd_publisher_;  
             rclcpp::Subscription<std_msgs::msg::String>::SharedPtr agv_status_sub_;  

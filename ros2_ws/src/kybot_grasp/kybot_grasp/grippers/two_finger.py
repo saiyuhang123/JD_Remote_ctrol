@@ -47,7 +47,7 @@ class TwoFingerGripper(GripperBase):
                  open_speed: int = 400,
                  close_speed: int = 500,
                  close_force: int = 600,
-                 tip_length: float = 0.12,
+                 tip_length: float = 0.15,
                  feedback_max_age: float = 1.0):
         self._node = robot_node
         self._id = gripper_id

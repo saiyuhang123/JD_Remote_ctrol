@@ -10,7 +10,7 @@ def main():
     cases = [
         "initialWindowFitsAvailableScreen",
         "odometrySourceFollowsModeAndPreservesNavigationChoice",
-        "kybotOdometryIsFixedToExistingEkf",
+        "kybotFastlioOdometryIsFixedToLio",
         "responsiveLayout:full-hd",
         "responsiveLayout:laptop",
         "responsiveLayout:compact",

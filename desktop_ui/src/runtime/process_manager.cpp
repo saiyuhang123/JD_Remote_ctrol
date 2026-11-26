@@ -90,7 +90,7 @@ QStringList ProcessManager::launchArguments(const DesktopConfig &config, const P
     args << "enable_patrol:=true" << "enable_recorded_routes:=false";
   if (p.backend == "fastlio") {
     args << "pcd_map:=" + prefix + ".pcd";
-    args << "odom_source:=" + (p.mapping ? QString("lio") : odom);
+    args << "odom_source:=" + (p.mapping || config.robotPlatform == "kybot" ? QString("lio") : odom);
     if (!p.mapping) args << "map:=" + navigationMap;
   } else if (!p.mapping) {
     args << "map:=" + navigationMap;

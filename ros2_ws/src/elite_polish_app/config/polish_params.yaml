@@ -128,6 +128,7 @@ ysURForceAppControl:
     # 当前试运行只打磨工件宽度中心的一行，完成后直接安全退刀返回。
     polishproduct_width: 0.15        # 打磨宽度(m) = 工件宽 15cm
     polishcurve_ycount: 1            # 单行打磨；目标行位于工件宽度中心
+    simulation_clearance_m: 0.05     # 模拟轨迹沿板面法向抬高的距离(m)
     dz_polish_startup_tool: -0.08   # 打磨预备点沿 tool z 抬高(m, 负值=远离工件)
     speed_level: 4                  # 速度等级(影响轨迹点数/时长)。2→3: 扫掠时长40s→60s，
                                     # 切向速度7.5mm/s→5mm/s，降低法向扰动注入速率，配合力控提速吸收。
@@ -142,9 +143,9 @@ ysURForceAppControl:
     retract_disable_settle_time: 1.0
 
     # ---- 示教姿态 ----
-    # 2026-08-02 改: 地面平放板+法兰向下打磨布置。home/拍照位=用户示教值。
-    # 与抓取调度的 HOME2_JOINTS 完全一致；导航前、打磨结束、失败/取消收尾都回此收拢位。
-    home_q_deg: [-2.2001579333, 19.6982889966, -154.8017370884, -86.2989031026, 94.1025882723, 84.2018775724]  # Home2(由抓取侧弧度值精确换算)
+    # 打磨 Home 用于导航收臂和打磨回位，观察位用于打磨前拍照定位。
+    # 桌面示教保存的两组关节角分别覆盖以下启动默认值。
+    home_q_deg: [-2.2001579333, 19.6982889966, -154.8017370884, -86.2989031026, 94.1025882723, 84.2018775724]  # 打磨 Home（度）
     camera_capture_q_rad: [-0.020944, -1.001819, -1.661553, -1.193805, 1.570796, 1.675516]  # 拍照位(弧度制)
     polish_base_q_rad: [0.050615, -1.385791, -1.876229, -0.523599, 1.642355, 0.174533]     # 打磨基准位(弧度制, 2026-08-02 地面板正上方20cm示教)
 
@@ -178,7 +179,7 @@ ysCamera3DSolver:
     roi_mode: depth
     depth_board_request_topic: /elite_polish/depth_board_request
     depth_board_cloud_topic: /elite_polish/depth_board_points
-    depth_detection_wait_timeout: 3.0          # 发视觉命令后等待新深度检测结果的最长时间(s)
+    depth_detection_wait_timeout: 10.0         # 现场约 0.8 帧/s，为 5 帧识别和处理留出余量
     depth_axis_from_plane_pca: true            # 用矩形长轴决定扫掠方向，跟随板面平面内旋转
     dynamic_coarse_box_min: [0.70, -0.42, 0.19]   # base系粗搜索盒，必须罩住最大停车误差
     dynamic_coarse_box_max: [1.05,  0.20, 0.42]
@@ -264,7 +265,7 @@ depth_board_detect_node:
     # 地面主平面
     ransac_iterations: 160
     floor_distance_threshold_m: 0.004
-    floor_min_inlier_ratio: 0.45
+    floor_min_inlier_ratio: 0.40      # 现场参考平面约占有效采样点的 42%
     floor_max_rms_m: 0.004
 
     # 2026-08-19 现场深度实测：板面比地面高约 112.9mm，使用 90~140mm 质量门。

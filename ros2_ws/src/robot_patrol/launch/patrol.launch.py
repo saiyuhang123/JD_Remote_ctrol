@@ -63,7 +63,7 @@ def generate_launch_description():
             "start_deepseek_vision", default_value="false", choices=["true", "false"],
             description="启动 DeepSeek 在线图片识别服务"),
         DeclareLaunchArgument(
-            "deepseek_config_path", default_value="/home/jkbot/dshapi",
+            "deepseek_config_path", default_value=str(Path.home() / "dshapi"),
             description="本地 DeepSeek API 配置路径（不进入 git）"),
         patrol,
         recorder,

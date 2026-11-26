@@ -455,6 +455,55 @@ def test_map_correction_during_positioning_does_not_count_as_vehicle_motion(rig)
     assert len([event for event in rig.events if event[0]=='capture'])==1
 
 
+@pytest.mark.parametrize('fault, error_code', [
+    ('stationary', ''),
+    ('wheel_motion', 'INSPECTION_BASE_MOVED'),
+    ('stale_stamp', 'INSPECTION_POSE_UNAVAILABLE'),
+])
+def test_lio_drift_during_positioning_uses_chassis_odometry(rig, fault, error_code):
+    from nav_msgs.msg import Odometry
+    from rclpy.duration import Duration
+    from robot_patrol.node import PatrolNode
+
+    rig.step.shots = [rig.point.shots[0]]
+    odom = Odometry()
+    odom.header.frame_id = 'odom'
+    odom.child_frame_id = 'base_link'
+    odom.pose.pose.orientation.w = 1.0
+    now = rig.node.get_clock().now()
+    odom.header.stamp = now.to_msg()
+    parameters = {'odom_frame': 'odom', 'base_frame': 'base_link', 'feedback_max_age_sec': 1.5}
+    node = NS(latest_odom=lambda: (odom, time.monotonic()),
+              get_clock=rig.node.get_clock,
+              get_parameter=lambda name: NS(value=parameters[name]))
+    sequence = rig.inspection.sequence
+    sequence.motion_pose_source = '/odom'
+    sequence.motion_pose_provider = lambda: PatrolNode._inspection_odom_pose(node)
+
+    def drift_during_motion():
+        if not rig.setting.is_set():
+            return
+        rig.pose[0] = 0.059
+        if fault == 'wheel_motion':
+            odom.pose.pose.position.x = 0.06
+        if fault == 'stale_stamp':
+            odom.header.stamp = (now - Duration(seconds=3)).to_msg()
+
+    rig.on_get = drift_during_motion
+    result = rig.run()
+    assert result.error_code == error_code
+    record = rig.store.list_inspection_results(rig.mapping.map_id, 'run1')[0]
+    diagnostic = record.metadata['pose_guard']
+    assert diagnostic['pose_source'] == '/odom'
+    if error_code:
+        assert not result.success and rig.capture_count == 0
+        assert record.metadata['stop_confirmed']
+    else:
+        assert result.success and rig.capture_count == 1
+        assert diagnostic['map_displacement_m'] == pytest.approx(0.059)
+        assert diagnostic['displacement_m'] == 0.0
+
+
 def test_angles_arrived_but_zoom_did_not_never_captures(rig):
     rig.apply_zoom=False
     result=rig.run()
@@ -539,9 +588,7 @@ def test_point_shot_service_updates_owner_store_and_rejects_busy_writes(rig,tmp_
 
 
 def test_cli_calibration_and_saved_point_action_capture_both_views(rig,tmp_path):
-    from geometry_msgs.msg import TransformStamped
     from rclpy.action import ActionClient
-    from tf2_ros import StaticTransformBroadcaster
     from patrol_interfaces.action import InspectPoint
     from robot_patrol.node import PatrolNode
     from robot_patrol.map_metadata import read_map_binding
@@ -560,15 +607,6 @@ def test_cli_calibration_and_saved_point_action_capture_both_views(rig,tmp_path)
     ])
     fake=FakeNav(execute_duration=.1)
     fake.pose_x=fake.pose_y=-.5
-    # FakeNav publishes map->base_link; a fixed map->odom also exposes the
-    # continuous odometry frame used by the production motion guard.
-    odom_tf=StaticTransformBroadcaster(fake)
-    transform=TransformStamped()
-    transform.header.frame_id='map'
-    transform.child_frame_id='odom'
-    transform.header.stamp=fake.get_clock().now().to_msg()
-    transform.transform.rotation.w=1.
-    odom_tf.sendTransform(transform)
     rig.extra_nodes.extend([owner,fake])
     rig.executor.add_node(owner)
     rig.executor.add_node(fake)
@@ -604,7 +642,10 @@ def test_cli_calibration_and_saved_point_action_capture_both_views(rig,tmp_path)
     records=owner._store.list_inspection_results(mapping.map_id,result.run_id)
     assert len(records)==2 and all(record.success for record in records)
     assert {record.shot_id for record in records}=={'wide','side'}
-    assert all(record.metadata['pose_guard']['baseline']['x']==pytest.approx(-.5) for record in records)
+    for record in records:
+        assert record.metadata['robot_pose']['x'] == pytest.approx(-.5)
+        assert record.metadata['pose_guard']['pose_source'] == '/odom'
+        assert record.metadata['pose_guard']['baseline']['x'] == 0.0
 
 
 def test_changed_device_direction_requires_recalibration_before_any_motion(rig):

@@ -28,7 +28,8 @@ def path_part(value):
 
 
 class PtzShotSequence:
-    def __init__(self, client, callback_group=None, pose_provider=None, motion_pose_provider=None):
+    def __init__(self, client, callback_group=None, pose_provider=None,
+                 motion_pose_provider=None, motion_pose_source='odom→base_link'):
         from hk_camera.srv import ControlPTZ, GetPTZPose, SetPTZPose
         self.client, self.node = client, client.node
         self.Control, self.Get, self.Set = ControlPTZ, GetPTZPose, SetPTZPose
@@ -37,6 +38,7 @@ class PtzShotSequence:
         self.stop = self.node.create_client(ControlPTZ, '/hk_camera/control_ptz', callback_group=callback_group)
         self.pose_provider = pose_provider
         self.motion_pose_provider = motion_pose_provider
+        self.motion_pose_source = motion_pose_source
         self.settings = {}
         for name, default in DEFAULTS.items():
             if not self.node.has_parameter(name):
@@ -145,11 +147,10 @@ class PtzShotSequence:
         return distance, angle
 
     def _guard_pose(self, baseline, motion_baseline, diagnostic):
-        # Map corrections change map->base_link even while the chassis stands
-        # still. Keep that pose fresh for diagnostics, but check physical motion
-        # against continuous odom->base_link instead.
+        # Map corrections and localization drift can occur at standstill.
+        # Record them while checking physical motion against chassis feedback.
         pose = self._pose()
-        motion_pose = self._read_pose(self.motion_pose_provider, 'odom→base_link')
+        motion_pose = self._read_pose(self.motion_pose_provider, self.motion_pose_source)
         distance, angle = self._pose_change(motion_pose, motion_baseline)
         map_distance, map_angle = self._pose_change(pose, baseline)
         diagnostic.update(checked_at_ns=now_ns(), last_map_pose=pose, last_odom_pose=motion_pose,
@@ -261,8 +262,8 @@ class PtzShotSequence:
                 self.client.ptz_lease.acquire(flags)
                 baseline = self._pose()
                 metadata['robot_pose'] = baseline
-                motion_baseline = self._read_pose(self.motion_pose_provider, 'odom→base_link')
-                diagnostic = dict(pose_source='odom→base_link', baseline=motion_baseline,
+                motion_baseline = self._read_pose(self.motion_pose_provider, self.motion_pose_source)
+                diagnostic = dict(pose_source=self.motion_pose_source, baseline=motion_baseline,
                                   translation_limit_m=self.settings['base_motion_m'],
                                   rotation_limit_deg=self.settings['base_motion_deg'])
                 metadata['pose_guard'] = diagnostic

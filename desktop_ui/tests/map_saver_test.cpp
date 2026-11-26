@@ -30,10 +30,10 @@ QByteArray cloud(bool valid) {
   QTextStream stream(&data);
   stream.setRealNumberPrecision(12);
   stream << "# .PCD v0.7\nVERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\n"
-            "COUNT 1 1 1\nWIDTH 121\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS 121\nDATA ascii\n";
-  for (int x = 0; x <= 10; ++x)
-    for (int y = 0; y <= 10; ++y)
-      stream << 10.12345678 + .04*x << ' ' << 20.23456789 + .04*y << ' ' << (valid ? .3 : 10.) << '\n';
+            "COUNT 1 1 1\nWIDTH 1681\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS 1681\nDATA ascii\n";
+  for (int x = 0; x <= 40; ++x)
+    for (int y = 0; y <= 40; ++y)
+      stream << 10.12345678 + .1*x << ' ' << 20.23456789 + .1*y << ' ' << (valid ? .3 : 10.) << '\n';
   stream.flush();
   return data;
 }

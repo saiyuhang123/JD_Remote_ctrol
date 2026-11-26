@@ -15,19 +15,15 @@ import json
 import os
 import queue
 import threading
-import time
 
 import rclpy
 import yaml
 from rclpy.node import Node
 from std_msgs.msg import String
-from nav_msgs.msg import Odometry
-from sensor_msgs.msg import LaserScan
-from geometry_msgs.msg import Twist
 
 from patrol_interfaces.msg import PatrolStatus
 from .llm_client import LLMClient, LLMError
-from .tools import (STATE_NAMES, ToolExecutor, WaitInterrupted,
+from .tools import (STATE_NAMES, NavigationFailed, ToolExecutor, WaitInterrupted,
                     tool_schemas_for_category)
 from .waypoints import load_waypoints
 
@@ -56,10 +52,10 @@ stop_now / say / get_robot_status 在任何类别下都能用；紧急停车立�
 工作方式: 分步同步执行。
 1. 把用户的复合指令拆成有序步骤, 一步一步调用工具。每个工具都返回真实执行结果,
    必须看上一步结果再决定下一步: 失败就停止后续步骤并向用户说明原因, 不要硬往下走。
-2. 导航用 navigate_and_wait: 纯导航, 会等到真正到达/失败才返回(不触发点位yaml
-   预配置动作, 那些由你按需单独调用)。
-3. 只有"纯多点跑圈巡检、途中不需要看结果做决定"时才用 run_route 一次下发;
-   单点快速前往(不等结果)才用 goto_waypoint。
+2. 只前往点位，或者用户指定到某个点位抓某类物体，先用 navigate_and_wait。
+   确认已到达并停稳后，再调用 grasp_target 等作业工具。
+3. 用户要求按点位已保存的动作执行时，单点用 goto_waypoint，多点用 run_route。
+   已保存为到点抓取时，巡检服务会在停稳后执行一次抓取和收臂。只收到启动回执时查询任务状态。
 4. "回来/返回"的目标也必须是白名单里的点位名；回出发点用 return_home，
    必须精确存在“出发点”，不存在就如实说明并询问目的地，严禁自己猜。
 5. 名字严格用白名单; 不确定先调 list_waypoints; 名单里没有的说去不了, 不许编造。
@@ -73,9 +69,11 @@ stop_now / say / get_robot_status 在任何类别下都能用；紧急停车立�
 9. 全部用简洁的中文口语回答, 一两句话说完。
 
 工具使用策略：先用 get_robot_status 查状态再动作，read 类工具可自由查询。
-作业类动作前必须确认车已停稳、机械臂已收回；状态未知时先检查，必要时用 stow_arm
-等待真实收臂确认，不能把旧回执当成当前姿态。用户要“抓/放/打磨”时只调用
+作业类动作前必须确认车已停稳、机械臂已收回。以工具返回的实时反馈为准；缺少反馈时
+报告缺少哪一路，已确认机械臂未收回时可用 stow_arm 等待收臂。用户要“抓/放/打磨”时只调用
 对应意图级工具，绝不自行拼机械臂关节、TCP位姿、速度或原始坐标动作。
+抓取后在当前停车位等待下一条指令。只有用户明确要求底盘后退时才调用 retreat。
+夹持结果未知时，只播报抓取动作已完成和夹持结果未知。
 失败就如实说失败并停止后续步骤，同一个动作的重试不得超过2次。"""
 
 
@@ -102,12 +100,7 @@ class BrainNode(Node):
         self._last_status = None
         self._waiting = 0  # >0 表示有同步工具在等任务终态, 期间不重复播报事件
         self._interrupt = threading.Event()  # 新指令到达时置位, 中断等待
-        self._last_odom = None       # (Odometry, 接收时刻 monotonic)
-        self._last_scan = None       # (LaserScan, 接收时刻 monotonic)
         self._category = None       # 跨用户回合保持，由 select_category 显式切换
-
-        # /cmd_vel 发布器: approach 工具慢速逼近用 (与 executor 同一入口)
-        cmd_vel_pub = self.create_publisher(Twist, '/cmd_vel', 10)
 
         # 工具执行器
         self._tools = ToolExecutor(
@@ -119,13 +112,9 @@ class BrainNode(Node):
             end_effector_mode=self._end_effector_mode,
             interrupt_check=self._interrupt.is_set,
             set_waiting=self._set_waiting,
-            odom_provider=self._get_odom,
-            scan_provider=self._get_scan,
-            cmd_vel_pub=cmd_vel_pub,
-            approach_speed=self._approach_speed,
-            approach_stop_distance=self._approach_stop_distance,
-            approach_max_distance=self._approach_max_distance,
-            audit_file=self._audit_file)
+            retreat_speed=self.get_parameter('retreat_speed').value,
+            audit_file=self._audit_file,
+            base_odom_topic=self.get_parameter('base_odom_topic').value)
 
         # ROS 接线
         self._reply_pub = self.create_publisher(String, '/brain_reply', 10)
@@ -133,8 +122,6 @@ class BrainNode(Node):
         self.create_subscription(String, '/brain_text', self._on_text, 10)
         self.create_subscription(PatrolStatus, '/patrol/status',
                                  self._on_status, 10)
-        self.create_subscription(Odometry, '/odometry/filtered', self._on_odom, 10)
-        self.create_subscription(LaserScan, '/scan_fe', self._on_scan, 10)
 
         # LLM 工作线程: 回调只入队, 避免阻塞 executor
         self._queue = queue.Queue()
@@ -162,10 +149,8 @@ class BrainNode(Node):
         self.declare_parameter('arm_timeout_sec', 130.0)   # 机械臂调用上限
         self.declare_parameter('polish_timeout_sec', 1020.0)
         self.declare_parameter('end_effector_mode', 'twofinger')
-        # approach 逼近参数, 与 mission_executor 的 driveDistance 一致
-        self.declare_parameter('approach_speed', 0.1)          # m/s
-        self.declare_parameter('approach_stop_distance', 0.7)  # 前方障碍早停 (m)
-        self.declare_parameter('approach_max_distance', 1.5)   # 单次逼近上限 (m)
+        self.declare_parameter('base_odom_topic', '/odom')
+        self.declare_parameter('retreat_speed', 0.1)
         self.declare_parameter('history_max', 20)
         self.declare_parameter('audit_file', '~/.kybot_brain/audit.jsonl')
 
@@ -193,9 +178,6 @@ class BrainNode(Node):
                 'twofinger', 'softtouch', 'linkerhand', 'polish'):
             raise ValueError('非法 end_effector_mode: %s'
                              % self._end_effector_mode)
-        self._approach_speed = p('approach_speed').value
-        self._approach_stop_distance = p('approach_stop_distance').value
-        self._approach_max_distance = p('approach_max_distance').value
         self._history_max = p('history_max').value
         self._audit_file = p('audit_file').value
 
@@ -234,9 +216,9 @@ class BrainNode(Node):
         if self._end_effector_mode == 'polish':
             mode_title = '打磨头'
             mode_rules = (
-                '末端互斥硬约束：当前禁止抓取、放置、张手、抓取逼近和预备位工具。'
+                '末端互斥硬约束：当前禁止抓取、放置、张手和预备位工具。'
                 '需要打磨时先 navigate_and_wait 到点，再调用 polish；polish 本身就是命令3，'
-                '已经包含拍摄位→深度识别→接触→打磨→Home2，不要拆开或额外调用 approach。')
+                '已经包含拍摄位→深度识别→接触→打磨→Home2。')
         else:
             mode_title = {
                 'twofinger': '二指夹爪',
@@ -244,15 +226,14 @@ class BrainNode(Node):
                 'linkerhand': '灵巧手',
             }[self._end_effector_mode]
             mode_rules = (
-                '末端互斥硬约束：当前禁止打磨。抓取前必须先调 approach 慢速逼近到目标跟前，'
-                '再调 grasp；grasp 结束后会自动后退到导航位置。')
+                '当前末端执行视觉抓取。到点停稳后用 grasp_target 在当前位置直接抓取。')
         return SYSTEM_PROMPT_TMPL.format(
             waypoint_lines=lines, mode_title=mode_title,
             mode_rules=mode_rules)
 
     # ---------- ROS 回调 ----------
 
-    # 只有明确的控制/转向意图才打断执行中的等待(导航/逼近);
+    # 只有明确的控制/转向意图才打断执行中的等待。
     # 查状态、闲聊等新指令排队处理, 不打断 (语音场景误识别多, 全部打断会误杀任务)
     INTERRUPT_KEYWORDS = ('停', '取消', '别', '算了', '回')
 
@@ -290,22 +271,6 @@ class BrainNode(Node):
         with self._lock:
             return self._last_status
 
-    def _on_odom(self, msg):
-        with self._lock:
-            self._last_odom = (msg, time.monotonic())
-
-    def _on_scan(self, msg):
-        with self._lock:
-            self._last_scan = (msg, time.monotonic())
-
-    def _get_odom(self):
-        with self._lock:
-            return self._last_odom
-
-    def _get_scan(self):
-        with self._lock:
-            return self._last_scan
-
     def _set_waiting(self, active):
         with self._lock:
             self._waiting += 1 if active else -1
@@ -328,9 +293,10 @@ class BrainNode(Node):
 
     def _handle(self, text):
         self._interrupt.clear()  # 新回合开始, 清掉自己的中断标记
+        # 点位查询会等待 ROS 服务回执，状态回调需要能取得会话锁。
+        prompt = self._build_system_prompt()
         with self._lock:
-            self._messages[0] = {'role': 'system',
-                                 'content': self._build_system_prompt()}
+            self._messages[0] = {'role': 'system', 'content': prompt}
             self._messages.append({'role': 'user', 'content': text})
             self._trim_history_locked()
 
@@ -385,6 +351,17 @@ class BrainNode(Node):
                         'name': name,
                         'content': result,
                     })
+                    if isinstance(result, NavigationFailed):
+                        for rest in tool_calls[i + 1:]:
+                            self._messages.append({
+                                'role': 'tool',
+                                'tool_call_id': rest.get('id', ''),
+                                'name': rest.get('function', {}).get('name', ''),
+                                'content': '导航未完成，后续操作已中止。',
+                            })
+                if isinstance(result, NavigationFailed):
+                    self._announce(result)
+                    return
         self._announce('处理超时: 工具调用轮数过多, 请换个说法再试')
 
     def _ordered_snapshot_locked(self):

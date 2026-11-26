@@ -105,9 +105,9 @@ private slots:
     QVERIFY(write(active + ".pcd", "old navigation PCD"));
     QVERIFY(write(active + ".yaml", "old navigation YAML"));
     const QByteArray pcd = [] {
-      QByteArray value = "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 121\nHEIGHT 1\nPOINTS 121\nDATA ascii\n";
-      for (int x=0; x<=10; ++x) for (int y=0; y<=10; ++y)
-        value += QByteArray::number(x*.04) + " " + QByteArray::number(y*.04) + " 0.3\n";
+      QByteArray value = "VERSION 0.7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\nWIDTH 1681\nHEIGHT 1\nPOINTS 1681\nDATA ascii\n";
+      for (int x=0; x<=40; ++x) for (int y=0; y<=40; ++y)
+        value += QByteArray::number(x*.1) + " " + QByteArray::number(y*.1) + " 0.3\n";
       return value;
     }();
     auto node = std::make_shared<rclcpp::Node>("single_pass_map_ui_fixture");

@@ -34,7 +34,11 @@ bash desktop_ui/scripts/run.sh
 
 界面“显示方案”提供 FAST-LIO 三维建图、FAST-LIO 定位 / Nav2、SLAM Toolbox 二维建图、AMCL 定位 / Nav2、Cartographer 二维建图和 Cartographer 定位 / Nav2。启动前选择地图前缀，并按现场情况勾选“雷达 / IMU”“底盘驱动”“底盘控制桥”。CAN1 需已按 KYBOT 原配置设为 500 kbit/s 并处于 UP；本适配不执行 sudo 配网。
 
-KYBOT 固定使用 YHS 轮速 + IMU 的 EKF `/odometry/filtered` 和 `odom → base_link`，FAST-LIO/AMCL/Cartographer 分别提供 `map → odom`。二维雷达 `/scan_fe` 在新流程中重映射为 `/scan`。Nav2 `/cmd_vel_auto` 与 UI `/cmd_vel_teleop` 经 `twist_mux` 仲裁后送入 YHS 控制桥；巡航时同时启用 `patrol_guard` 失联锁和急停锁。支持普通 Nav2 点位路线巡航、暂停/继续/取消和返航；录制路网、录制轨迹跟随及对应插件保持禁用。
+该入口默认启动或复用完整语音对话链 `voice_client → kybot_brain → tts_node`：“相机与业务 → 语音”页把录音识别为文字，大脑生成回复并按指令调用现有导航、巡检或机械臂工具，回答由播放器播报。退出界面只回收本入口启动的组件，已有 `/voice_client`、`/brain_node`、`/tts_node` 会分别复用；`ENABLE_VOICE=0` 可关闭整条链的自动启动，离线预览也不会启动。
+
+麦克风默认使用可由 PulseAudio 共享的 `pulse`，语音识别与 DeepSeek 播报默认读取 `~/.config/deepseek/api_key`，大脑沿用 `kybot_brain/config/brain.yaml` 的模型和密钥配置。可用 `VOICE_DEVICE`、`VOICE_API_KEY_FILE`、`VOICE_MAX_RECORD_SECONDS`、`VOICE_TTS_VOICE_ID` 和 `END_EFFECTOR_MODE` 覆盖对应启动参数。语音决策是否实际执行仍取决于定位、导航、巡检、机械臂等底层服务及现场安全条件。
+
+KYBOT 的 FAST-LIO 定位导航固定使用自身 `/Odometry` 和 `odom → base_link`，不启动或依赖 EKF；ICP 提供 `map → odom`。AMCL/Cartographer 仍使用 YHS 轮速 + IMU 的 EKF `/odometry/filtered`。二维雷达 `/scan_fe` 在新流程中重映射为 `/scan`。Nav2 `/cmd_vel_auto` 与 UI `/cmd_vel_teleop` 经 `twist_mux` 仲裁后送入 YHS 控制桥；巡航时同时启用 `patrol_guard` 失联锁和急停锁。支持普通 Nav2 点位路线巡航、暂停/继续/取消和返航；录制路网、录制轨迹跟随及对应插件保持禁用。
 
 桌面底部“详情”读取 YHS `/chassis_info_fb`，显示 SOC、电压、电流、剩余容量、温度、BMS 报警、挡位、控制模式和转角。相机页使用本工程构建的 `hk_camera` 与 `ptz_pelco`，支持基础预览、485 云台、镜头变倍和预置位；“设备执勤”仅显示独立云台，不显示气体检测。人脸、行人、车牌及字符识别使用 Orin 的 ONNX Runtime CUDA，禁止静默回退 CPU。网页业务入口已移除。`kybot_grasp` 集成 Elite CS66、Percipio 和三种夹爪，机械臂底座按正装处理；UI 的“机械臂”页支持只读自动识别夹爪及显式抓取命令，不包含巡航自动抓取。
 

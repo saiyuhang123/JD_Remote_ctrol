@@ -1,13 +1,19 @@
+import threading
 import time
 from functools import partial
 
 import rclpy
 from rclpy.callback_groups import ReentrantCallbackGroup
 from geometry_msgs.msg import PoseStamped, WrenchStamped
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from sensor_msgs.msg import JointState
-from std_msgs.msg import String
+from std_msgs.msg import Bool, String
 from std_srvs.srv import SetBool, Trigger
-from kybot_grasp.motion_confirmation import JOINT_NAMES
+from kybot_grasp.motion_confirmation import JOINT_NAMES, MotionCheck
+
+
+class ArmStopped(RuntimeError):
+    """The arm's software stop is latched."""
 
 
 class GraspRosInterface:
@@ -15,6 +21,12 @@ class GraspRosInterface:
         self.controller = controller
         self.robot = controller.robot
         self.callback_group = ReentrantCallbackGroup()
+        self._arm_stop_latched = False
+        self._script_lock = threading.Lock()
+        self._arm_stop_sub = self.robot.create_subscription(
+            Bool, '/elite_arm/emergency_stopped', self._on_arm_stop,
+            QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
+            callback_group=self.callback_group)
         self.script_pub = self.robot.create_publisher(
             String, '/script_sender/script_command', 10)
         self.target_class_pub = self.robot.create_publisher(
@@ -27,7 +39,7 @@ class GraspRosInterface:
             WrenchStamped, '/force_torque_sensor_broadcaster/wrench',
             self._wrench_callback, 10)
         self._joint_feedback_sub = self.robot.create_subscription(
-            JointState, '/joint_states', self._joint_feedback_callback, 10,
+            JointState, '/joint_states', self._joint_feedback_callback, qos_profile_sensor_data,
             callback_group=self.callback_group)
         self._tcp_feedback_sub = self.robot.create_subscription(
             PoseStamped, '/tcp_pose_broadcaster/pose', self._tcp_feedback_callback, 10,
@@ -44,8 +56,11 @@ class GraspRosInterface:
                 ('grasp', self._grasp), ('grasp_hold', self._grasp_hold),
                 ('open', self._open), ('close', self._close),
                 ('home', self._home), ('home2', self._home2), ('stow', self._home),
+                ('at_home', self._at_home),
                 ('ready', self._ready), ('place', self._place),
                 ('status', self._status)):
+            if name != 'status':
+                callback = self._guard_arm_stop(callback)
             if name not in ('open', 'close', 'status'):
                 callback = self._exclusive_motion(callback)
             self.robot.create_service(
@@ -74,9 +89,32 @@ class GraspRosInterface:
         response.success, response.message = self.controller.save_home_pose(pose)
         return response
 
+    def _on_arm_stop(self, message):
+        if message.data:
+            with self._script_lock:
+                self._arm_stop_latched = True
+
+    def check_arm_running(self):
+        if self._arm_stop_latched:
+            raise ArmStopped('机械臂软件急停保持中，动作已中止')
+
+    def _guard_arm_stop(self, callback):
+        def handle(request, response):
+            try:
+                self.check_arm_running()
+                result = callback(request, response)
+                self.check_arm_running()
+                return result
+            except ArmStopped as error:
+                response.success = False
+                response.message = str(error)
+                return response
+        return handle
+
     def publish_script(self, script):
-        message = String(data=script)
-        self.script_pub.publish(message)
+        with self._script_lock:
+            self.check_arm_running()
+            self.script_pub.publish(String(data=script))
 
     def set_target_class(self, class_name):
         self.target_class_pub.publish(String(data=class_name))
@@ -155,6 +193,27 @@ class GraspRosInterface:
         return self._control_response(
             response, self.controller.home, self.controller, '已到导航 Home 位姿', '回导航 Home 失败')
 
+    def _at_home(self, _request, response):
+        """用新的关节反馈查询导航 Home，success 表示已在 Home 且停稳。"""
+        check = MotionCheck(self.controller.motion_feedback,
+                            target_joints=self.controller.workflow.home_joints)
+        deadline = time.monotonic() + 1.0
+        while True:
+            status = check.poll()
+            if (status in ('done', 'moving', 'target_error', 'invalid_target')
+                    or time.monotonic() >= deadline):
+                break
+            time.sleep(0.05)
+        response.success = status == 'done'
+        response.message = {
+            'done': '实时关节反馈确认已在导航 Home 并停稳',
+            'moving': '实时关节反馈显示机械臂仍在移动',
+            'target_error': '实时关节反馈显示机械臂未在导航 Home',
+            'invalid_target': '导航 Home 位姿配置无效',
+            'settling': '机械臂到达导航 Home，停稳待确认',
+        }.get(status, '缺少新鲜有效的六轴关节反馈（/joint_states）')
+        return response
+
     def _home2(self, _request, response):
         self.robot.get_logger().info('[服务] 收到回 Home2 指令')
         return self._control_response(
@@ -187,8 +246,8 @@ class GraspRosInterface:
         wait_sec = 60.0 if enabled else 1.0
         client = None
         waited = False
-        deadline = time.time() + wait_sec
-        while time.time() < deadline:
+        deadline = time.monotonic() + wait_sec
+        while time.monotonic() < deadline:
             if self.perception_enable.service_is_ready():
                 client = self.perception_enable
                 break
@@ -200,16 +259,27 @@ class GraspRosInterface:
                 print(f'   [感知] 正在等待感知节点上线（最多 {int(wait_sec)}s）...')
             time.sleep(0.2)
         if client is None:
-            print('   !! 感知开关服务不可用（qwen_vision 切换器或感知节点未启动？）')
+            self.robot.get_logger().warning('感知开关服务未就绪')
             return False
-        future = client.call_async(SetBool.Request(data=bool(enabled)))
-        start = time.time()
-        while not future.done() and time.time() - start < 3.0:
-            time.sleep(0.02)
-        if not future.done():
-            print('   !! 感知开关服务超时')
+        action = '开启' if enabled else '关闭'
+        # A genuine YOLO-World category change can spend about 10 seconds
+        # rebuilding the text embeddings before the enable service runs.
+        deadline = time.monotonic() + (15.0 if enabled else 3.0)
+        try:
+            future = client.call_async(SetBool.Request(data=bool(enabled)))
+            while not future.done() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            if not future.done():
+                client.remove_pending_request(future)
+                self.robot.get_logger().warning(f'感知{action}确认超时')
+                return False
+            response = future.result()
+        except Exception as error:
+            self.robot.get_logger().warning(f'感知{action}请求异常 {error}')
             return False
-        return True
+        if not response.success:
+            self.robot.get_logger().warning(f'感知{action}被拒绝 {response.message}')
+        return response.success
 
     def get_backend(self):
         if self.vision_backend.service_is_ready():
@@ -232,8 +302,10 @@ class GraspRosInterface:
         return 'yolo'
 
     def resend_external_script(self):
+        if self._arm_stop_latched:
+            return
         client = self.robot.create_client(
             Trigger, '/io_and_status_controller/resend_external_script')
-        if client.wait_for_service(timeout_sec=2.0):
+        if client.wait_for_service(timeout_sec=2.0) and not self._arm_stop_latched:
             future = client.call_async(Trigger.Request())
             rclpy.spin_until_future_complete(self.robot, future)

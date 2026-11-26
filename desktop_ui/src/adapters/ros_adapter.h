@@ -57,8 +57,11 @@ public:
   void recognize();
   void saveState(const QString &backend, const QString &prefix);
   void armCommand(const QString &command);
-  void saveArmPose(const QString &gripper, const QString &pose);
+  void emergencyStopArm();
+  bool armEmergencyStopped() const;
+  void saveArmPose(const QString &tool, const QString &pose);
   void polishCommand(const QString &command);
+  void setPolishToolEnabled(bool enabled);
   void setArmTarget(const QString &target);
   void publishVoicePtt(const QString &command);
 signals:
@@ -73,6 +76,7 @@ signals:
   void message(const QString &text);
   void navigationEvent(const QString &text);
   void armStatus(const QString &text);
+  void armEmergencyState(bool stopped);
   void voiceStatus(const QString &text);
 private:
   struct Impl;

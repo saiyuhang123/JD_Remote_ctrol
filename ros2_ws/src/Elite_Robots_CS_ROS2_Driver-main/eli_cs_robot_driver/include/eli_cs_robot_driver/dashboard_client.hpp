@@ -3,8 +3,11 @@
 
 #include <Elite/DashboardClient.hpp>
 #include <Elite/EliteException.hpp>
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <rclcpp/rclcpp.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <std_srvs/srv/trigger.hpp>
 
 #include "eli_dashboard_interface/srv/load.hpp"
@@ -26,6 +29,9 @@ class DashboardClient : public rclcpp::Node {
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr play_service_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr pause_service_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr stop_service_;
+    rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr arm_emergency_stop_service_;
+    rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr arm_stop_state_;
+    std::shared_ptr<std::atomic_bool> arm_stop_latched_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr brake_release_service_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr close_safety_dialog_service_;
     rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr unlock_protective_stop_service_;
@@ -61,7 +67,8 @@ class DashboardClient : public rclcpp::Node {
     }
 
    public:
-    DashboardClient(const rclcpp::NodeOptions& options);
+    DashboardClient(const rclcpp::NodeOptions& options,
+                    std::shared_ptr<std::atomic_bool> arm_stop_latched = {});
     ~DashboardClient();
 };
 

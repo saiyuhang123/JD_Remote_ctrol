@@ -74,7 +74,7 @@ MOVEL_A, MOVEL_V = 0.3, 0.05
 # 力控下探（guarded move）：最后几厘米慢速分段下降，触力即停，
 # 不再依赖精确的目标高度，防止压坏物体触发力报警
 FT_TOPIC = '/force_torque_sensor_broadcaster/wrench'
-FORCE_THRESHOLD = 2.0       # 硬保护阈值（N，力变化模长），任何方向大力即停
+FORCE_THRESHOLD = 5.0       # 硬保护阈值（N，力变化模长），任何方向大力即停
 FORCE_PROJ_THRESHOLD = 5.0   # 软接触阈值（N，下压方向投影）
 FORCE_PROJ_HITS = 3          # 投影连续超阈值次数，滤毛刺
 FORCE_APPROACH_H = 0.03      # 快速接近段终点 = 抓取点上方 3cm
@@ -442,7 +442,9 @@ class YoloGrasp:
         # 后台 MultiThreadedExecutor 已在全程处理订阅/服务回调，
         # 这里不能再 rclpy.spin_once 同一节点（一个节点挂两个执行器会
         # 互踩 wait set，导致服务回调卡死），只需等待数据更新。
+        self._check_arm_stop()
         time.sleep(n * dt)
+        self._check_arm_stop()
 
     # ---------------- 运动原语 ----------------
     def send_movej(self, joints_rad, a=MOVEJ_A, v=MOVEJ_V):
@@ -513,6 +515,10 @@ class YoloGrasp:
         self.ros.publish_script(script)
         print(f"  >> 已发送:\n{script}")
 
+    def _check_arm_stop(self):
+        if self.ros is not None:
+            self.ros.check_arm_running()
+
     def wait_motion_done(self, timeout=30.0, settle_eps=0.0008,
                          target_joints=None, target_tcp=None,
                          joint_tolerance=0.01, position_tolerance=0.003,
@@ -532,6 +538,7 @@ class YoloGrasp:
         self.last_motion_error = ''
         self.last_motion_status = 'feedback_stale'
         while time.monotonic() < deadline:
+            self._check_arm_stop()
             status = check.poll()
             if status != 'waiting_feedback':
                 self.last_motion_status = status
@@ -733,6 +740,7 @@ class YoloGrasp:
         self.latest_target_time = 0.0
         start = time.time()
         while self.latest_target is None and time.time() - start < timeout:
+            self._check_arm_stop()
             time.sleep(0.05)
         return self.latest_target is not None
 
@@ -752,6 +760,7 @@ class YoloGrasp:
             self._llm_clear_time = time.time()
         start = time.time()
         while time.time() - start < timeout:
+            self._check_arm_stop()
             if self.latest_target is not None:
                 return True
             if self.latest_qwen_done_time >= self._llm_clear_time:
@@ -831,9 +840,9 @@ class YoloGrasp:
         self.latest_qwen_done = None
         self.latest_qwen_done_time = 0.0
         self._llm_clear_time = time.time()
-        if not self._set_perception(True):
-            return False, "感知节点未响应（识别未开启，放弃）"
         try:
+            if not self._set_perception(True):
+                return False, "未收到感知开启确认，抓取已中止"
             # 2. 在当前观察位姿等待检测，在配置了备用位姿时继续搜索。
             #    哪个位姿检测到就在哪个位姿继续抓取。
             #    大模型模式必须等模型返回结果后再移动/超时/回位，
@@ -849,7 +858,7 @@ class YoloGrasp:
             else:
                 ok, msg = self._grasp_impl()
         finally:
-            # 目标已锁存（或抓取失败），关闭识别省算力
+            # 启动确认超时后也发关闭，覆盖迟到执行的开启请求。
             self._set_perception(False)
 
         # 需要保持当前位姿时，直接返回动作结果。
@@ -1354,6 +1363,8 @@ class YoloGrasp:
 
 
 def main():
+    from kybot_grasp.grasp_ros_interface import ArmStopped
+
     parser = argparse.ArgumentParser(description="YOLO 视觉抓取主程序")
     parser.add_argument("--gripper", default="linkerhand",
                         choices=["linkerhand", "two_finger", "soft_touch"],
@@ -1489,12 +1500,14 @@ def main():
                               "e=开关识别 t=切换目标 q=退出")
             except KeyboardInterrupt:
                 pass
+    except ArmStopped as error:
+        print(error)
     finally:
         executor.shutdown()
         g.resend_external_script()
         g.robot.destroy_node()
         rclpy.shutdown()
-        print("已退出（外部控制程序已恢复）")
+        print("已退出")
 
 
 if __name__ == '__main__':

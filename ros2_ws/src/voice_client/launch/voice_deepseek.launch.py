@@ -14,14 +14,16 @@ Differences from voice.launch.py (which starts brain + robot_aiui):
 * `tts_node` runs with `tts_backend:=deepseek` and falls back to edge-tts then
   espeak-ng if the network or the API fails.
 
-Do not run this together with `voice.launch.py`, or two nodes will answer on the
-same topics.
+`start_brain`, `start_voice` and `start_speaker` allow the desktop launcher to
+start only missing components. Do not start a second copy of a component that is
+already running in the same ROS domain.
 """
 import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
+from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 
@@ -38,6 +40,7 @@ def generate_launch_description():
         executable='brain_node',
         name='brain_node',
         output='screen',
+        condition=IfCondition(LaunchConfiguration('start_brain')),
         parameters=[brain_params, {
             'end_effector_mode': LaunchConfiguration('end_effector_mode'),
         }],
@@ -51,6 +54,7 @@ def generate_launch_description():
         executable='voice_client',
         name='voice_client',
         output='screen',
+        condition=IfCondition(LaunchConfiguration('start_voice')),
         parameters=[{
             'api_key_file': api_key_file,
             'device': LaunchConfiguration('device'),
@@ -63,6 +67,7 @@ def generate_launch_description():
         executable='tts_node',
         name='tts_node',
         output='screen',
+        condition=IfCondition(LaunchConfiguration('start_speaker')),
         parameters=[{
             'tts_backend': 'deepseek',
             'deepseek_voice_id': LaunchConfiguration('deepseek_voice_id'),
@@ -71,6 +76,15 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
+        DeclareLaunchArgument(
+            'start_brain', default_value='true',
+            description='启动大脑；已有 brain_node 时设为 false'),
+        DeclareLaunchArgument(
+            'start_voice', default_value='true',
+            description='启动语音识别；已有 voice_client 时设为 false'),
+        DeclareLaunchArgument(
+            'start_speaker', default_value='true',
+            description='启动语音播报；已有 tts_node 时设为 false'),
         DeclareLaunchArgument(
             'api_key_file', default_value=DEFAULT_KEY_FILE,
             description='持有 DeepSeek API Key 的文件（仓库外，权限 600）'),

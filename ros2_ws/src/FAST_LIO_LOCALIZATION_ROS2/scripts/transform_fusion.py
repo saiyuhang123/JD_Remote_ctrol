@@ -163,6 +163,21 @@ class TransformFusionNode(Node):
         t_msg.transform.rotation.z    = quat[2]
         t_msg.transform.rotation.w    = quat[3]
         self.tf_broadcaster.sendTransform(t_msg)
+        if self.odom_source == 'lio':
+            T_odom_to_base = self._mat_mul(T_odom_fl_to_body, self._inv_mat(self.base_from_body))
+            odom_xyz = T_odom_to_base[:3, 3]
+            odom_quat = self._mat_to_quat(T_odom_to_base)
+            odom_tf = TransformStamped()
+            odom_tf.header.stamp = t_msg.header.stamp
+            odom_tf.header.frame_id = 'odom'
+            odom_tf.child_frame_id = 'base_link'
+            odom_tf.transform.translation.x = float(odom_xyz[0])
+            odom_tf.transform.translation.y = float(odom_xyz[1])
+            odom_tf.transform.translation.z = float(odom_xyz[2])
+            odom_tf.transform.rotation = Quaternion(
+                x=float(odom_quat[0]), y=float(odom_quat[1]),
+                z=float(odom_quat[2]), w=float(odom_quat[3]))
+            self.tf_broadcaster.sendTransform(odom_tf)
         if self.broadcast_lio_frame:
             lio_tf = TransformStamped()
             lio_tf.header.stamp = t_msg.header.stamp

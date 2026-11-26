@@ -32,12 +32,15 @@ def settings(path):
     values = {key: float(config[key]) for key in
               ("z_min", "z_max", "resolution", "radius", "timeout_sec")}
     neighbors = config["min_neighbors"]
+    min_occupied = config["min_occupied_cells"]
     if (not all(math.isfinite(value) for value in values.values())
             or values["z_min"] >= values["z_max"]
             or any(values[key] <= 0 for key in ("resolution", "radius", "timeout_sec"))
-            or isinstance(neighbors, bool) or not isinstance(neighbors, int) or neighbors < 1):
+            or isinstance(neighbors, bool) or not isinstance(neighbors, int) or neighbors < 1
+            or isinstance(min_occupied, bool) or not isinstance(min_occupied, int) or min_occupied < 1):
         raise ValueError("切片参数无效，请检查 fastlio_map_export.yaml")
     values["min_neighbors"] = neighbors
+    values["min_occupied_cells"] = min_occupied
     return values
 
 
@@ -150,8 +153,14 @@ def export(prefix, config):
             if (grid.header.frame_id != "map" or grid.info.width == 0 or grid.info.height == 0
                     or len(grid.data) != grid.info.width * grid.info.height):
                 raise RuntimeError("PCD 切片输出的栅格无效")
+            occupied = sum(value >= 65 for value in grid.data)
+            if occupied < config["min_occupied_cells"]:
+                raise RuntimeError(
+                    f"PCD 切片仅剩 {occupied} 个有效障碍栅格，拒绝生成近乎空白的导航地图；"
+                    "请检查点云及高度/半径过滤参数")
             node.destroy_subscription(subscription)
-            print(f"切片完成：{grid.info.width} × {grid.info.height}，保存 PGM/YAML…", flush=True)
+            print(f"切片完成：{grid.info.width} × {grid.info.height}，"
+                  f"有效障碍栅格 {occupied}，保存 PGM/YAML…", flush=True)
             saver = subprocess.Popen([
                 executable("nav2_map_server", "map_saver_cli"), "-t", topic,
                 "-f", str(stage / "map"), "--fmt", "pgm", "--ros-args",

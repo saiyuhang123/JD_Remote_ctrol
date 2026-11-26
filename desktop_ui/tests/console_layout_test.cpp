@@ -95,7 +95,7 @@ private slots:
     process->stop(); QTRY_VERIFY_WITH_TIMEOUT(!process->running(), 3000);
     QTRY_VERIFY(source->isEnabled()); QCOMPARE(source->currentText(), QString("wheel_imu"));
   }
-  void kybotOdometryIsFixedToExistingEkf() {
+  void kybotFastlioOdometryIsFixedToLio() {
     const auto settings = config();
     MainWindow window(settings, true); window.show();
     QVERIFY(QTest::qWaitForWindowExposed(&window));
@@ -103,8 +103,8 @@ private slots:
     auto *description = window.findChild<QLabel *>("odometrySourceHint");
     window.findChild<QToolButton *>("runtimeAdvancedToggle")->setChecked(true);
     window.setProfileIndex(0);
-    QVERIFY(!source->isEnabled()); QCOMPARE(source->currentText(), QString("wheel_imu"));
-    QVERIFY(description->text().contains("KYBOT"));
+    QVERIFY(!source->isEnabled()); QCOMPARE(source->currentText(), QString("lio"));
+    QVERIFY(description->text().contains("不启动或依赖 EKF"));
     window.setProfileIndex(1);
     QCOMPARE(source->currentText(), QString("lio"));
     window.setProfileIndex(2);

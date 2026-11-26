@@ -28,6 +28,7 @@ captures/
 reports/
 data/vision/
 /data/kybot_grasp/home_poses.json*
+/data/elite_polish/
 maps/
 
 # ================= 本机私有配置覆盖（config.yaml 入库，本机差异用 local 覆盖）=================

@@ -13,6 +13,7 @@
 #include <std_msgs/msg/bool.hpp>
 #include <std_msgs/msg/string.hpp>
 #include <std_srvs/srv/trigger.hpp>
+#include <std_srvs/srv/set_bool.hpp>
 #include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_listener.h>
 #include <atomic>
@@ -112,6 +113,7 @@ struct RosAdapter::Impl {
   bool navReceived = false;
   std::map<quint64, std::function<void()>> cancelPending;
   quint64 nextRequest = 0;
+  std::atomic_bool armStopLatched{false};
   Impl(RosAdapter *o, const DesktopConfig &c) : owner(o), config(c) {
     auto nodeName = QStringLiteral("robot_desktop_state_") + QUuid::createUuid().toString(QUuid::WithoutBraces);
     nodeName.remove('-');
@@ -129,6 +131,13 @@ struct RosAdapter::Impl {
     clients["/map_save"] = node->create_client<std_srvs::srv::Trigger>("/map_save");
     clients["/loop_closure/save_map"] = node->create_client<std_srvs::srv::Trigger>("/loop_closure/save_map");
     clients["/loop_closure/save_bundle"] = node->create_client<std_srvs::srv::Trigger>("/loop_closure/save_bundle");
+    clients["/elite_arm/emergency_stop"] = node->create_client<std_srvs::srv::Trigger>("/elite_arm/emergency_stop");
+    subscriptions.push_back(node->create_subscription<std_msgs::msg::Bool>(
+      "/elite_arm/emergency_stopped", rclcpp::QoS(1).transient_local(),
+      [this](std_msgs::msg::Bool::ConstSharedPtr message) {
+        if (armStopLatched.exchange(message->data) != message->data)
+          emit owner->armEmergencyState(message->data);
+      }));
     for (const auto *command : {"login", "start_stream", "stop_stream"}) {
       const auto name = std::string("/hk_camera/") + command;
       clients[name] = node->create_client<std_srvs::srv::Trigger>(name);
@@ -157,11 +166,15 @@ struct RosAdapter::Impl {
     }); imagePump->start();
     tf = std::make_unique<tf2_ros::Buffer>(node->get_clock());
     listener = std::make_unique<tf2_ros::TransformListener>(*tf, node, false);
+    const auto updateOdom = [this](nav_msgs::msg::Odometry::ConstSharedPtr m) {
+      if (!std::isfinite(m->twist.twist.linear.x) || !std::isfinite(m->twist.twist.angular.z)) return;
+      state.speed = m->twist.twist.linear.x; state.yawRate = m->twist.twist.angular.z; odomTime = nowMs();
+    };
     subscriptions.push_back(node->create_subscription<nav_msgs::msg::Odometry>(
-      config.odomTopic.toStdString(), rclcpp::SensorDataQoS(), [this](nav_msgs::msg::Odometry::ConstSharedPtr m) {
-        if (!std::isfinite(m->twist.twist.linear.x) || !std::isfinite(m->twist.twist.angular.z)) return;
-        state.speed = m->twist.twist.linear.x; state.yawRate = m->twist.twist.angular.z; odomTime = nowMs();
-      }));
+      config.odomTopic.toStdString(), rclcpp::SensorDataQoS(), updateOdom));
+    if (config.robotPlatform == "kybot")
+      subscriptions.push_back(node->create_subscription<nav_msgs::msg::Odometry>(
+        "/Odometry", rclcpp::SensorDataQoS(), updateOdom));
     subscriptions.push_back(node->create_subscription<std_msgs::msg::Bool>(
       "/emergency_stop", rclcpp::QoS(10), [this](std_msgs::msg::Bool::ConstSharedPtr m, const rclcpp::MessageInfo &info) {
         state.estopped = m->data; stopTime = nowMs();
@@ -634,6 +647,14 @@ void RosAdapter::recognize() {
   emit requestFinished("ocr", false, "构建时未发现 ocr_interfaces 消息包");
 #endif
 }
+void RosAdapter::emergencyStopArm() {
+  auto request = std::make_shared<std_srvs::srv::Trigger::Request>();
+  impl_->request<std_srvs::srv::Trigger>("arm_emergency_stop", "/elite_arm/emergency_stop",
+    request, [this](auto response) {
+      emit requestFinished("arm_emergency_stop", response->success, QString::fromStdString(response->message));
+    });
+}
+bool RosAdapter::armEmergencyStopped() const { return impl_->armStopLatched.load(); }
 void RosAdapter::armCommand(const QString &command) {
   const QStringList allowed{"open", "close", "grasp", "grasp_hold", "place", "home", "home2", "ready", "status"};
   if (!allowed.contains(command)) { emit message("不支持的机械臂命令：" + command); return; }
@@ -644,29 +665,42 @@ void RosAdapter::armCommand(const QString &command) {
     emit requestFinished("arm_command", r->success, QString::fromStdString(r->message));
   }, command == "status" ? 0 : 300000);
 }
-void RosAdapter::saveArmPose(const QString &gripper, const QString &pose) {
-  const QString operation = "arm_pose/" + gripper;
+void RosAdapter::saveArmPose(const QString &tool, const QString &pose) {
+  const QString operation = "arm_pose/" + tool;
+  const bool polish = tool == "polish";
   const QStringList grippers{"linkerhand", "two_finger", "soft_touch"};
-  if (!grippers.contains(gripper) || (pose != "home" && pose != "home2")) {
-    emit requestFinished(operation, false, "夹爪或位姿类型无效");
+  const bool validPose = pose == "home" || pose == (polish ? "observation" : "home2");
+  if ((!polish && !grippers.contains(tool)) || !validPose) {
+    emit requestFinished(operation, false, "末端或位姿类型无效");
     return;
   }
-  const auto service = QString("/yolo_grasp/%1/save_%2").arg(gripper, pose).toStdString();
+  const auto service = (polish ? QString("/elite_polish/save_%1").arg(pose) :
+                        QString("/yolo_grasp/%1/save_%2").arg(tool, pose)).toStdString();
   auto request = std::make_shared<std_srvs::srv::Trigger::Request>();
   impl_->request<std_srvs::srv::Trigger>(operation, service, request, [this, operation](auto r) {
     emit requestFinished(operation, r->success, QString::fromStdString(r->message));
   }, 4000);
 }
 void RosAdapter::polishCommand(const QString &command) {
-  const QStringList allowed{"run", "cancel", "home"};
+  const QStringList allowed{"run", "simulate", "cancel", "home"};
   if (!allowed.contains(command)) { emit message("不支持的打磨命令：" + command); return; }
   const auto service = "/elite_polish/" + command.toStdString();
   if (!impl_->clients[service]) impl_->clients[service] = impl_->node->create_client<std_srvs::srv::Trigger>(service);
   auto request = std::make_shared<std_srvs::srv::Trigger::Request>();
-  const int motionTimeoutMs = command == "run" ? 1020000 : command == "home" ? 120000 : 0;
+  const bool followsPolishPath = command == "run" || command == "simulate";
+  const int motionTimeoutMs = followsPolishPath ? 1020000 : command == "home" ? 120000 : 0;
   impl_->request<std_srvs::srv::Trigger>("arm_command", service, request, [this](auto r) {
     emit requestFinished("arm_command", r->success, QString::fromStdString(r->message));
   }, motionTimeoutMs);
+}
+void RosAdapter::setPolishToolEnabled(bool enabled) {
+  using SetBool = std_srvs::srv::SetBool;
+  const QString operation = enabled ? "polish_tool_on" : "polish_tool_off";
+  auto request = std::make_shared<SetBool::Request>();
+  request->data = enabled;
+  impl_->request<SetBool>(operation, "/elite_polish/set_tool_enabled", request, [this, operation](auto r) {
+    emit requestFinished(operation, r->success, QString::fromStdString(r->message));
+  }, 4000);
 }
 void RosAdapter::setArmTarget(const QString &target) {
   if (target.trimmed().isEmpty()) { emit message("抓取目标类别不能为空"); return; }

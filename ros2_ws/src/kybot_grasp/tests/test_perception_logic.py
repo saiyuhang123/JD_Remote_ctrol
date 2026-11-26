@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import numpy as np
 
 from kybot_grasp.perception_logic import (
@@ -48,3 +50,21 @@ def test_depth_freshness_rejects_old_and_misordered_frames():
     assert freshness.accept(102, 101)
     assert freshness.rejected_old == 1
     assert freshness.rejected_before_color == 1
+
+
+def test_repeated_target_class_reuses_applied_world_prompts():
+    from kybot_grasp.yolo_grasp_perception import YoloGraspPerceptionNode
+
+    updates = []
+    node = SimpleNamespace(target_classes={'apple'}, _world_classes_applied=True,
+                           get_logger=lambda: SimpleNamespace(info=lambda _message: None))
+
+    def apply_classes():
+        updates.append(node.target_classes)
+        return len(updates) > 1
+
+    node._apply_world_classes = apply_classes
+    for text in ('apple', ' apple,apple ', 'cup, apple', ' apple,cup ', 'cup, apple', 'all', ''):
+        YoloGraspPerceptionNode._target_class_cb(node, SimpleNamespace(data=text))
+    # The first real change fails to apply. Sending the same selection retries it.
+    assert updates == [{'apple', 'cup'}, {'apple', 'cup'}, set()]

@@ -31,7 +31,47 @@ ArmPanel::ArmPanel(const DesktopConfig &config, RosAdapter *ros, bool offline, Q
   auto *session = new QGridLayout;
   start_ = new QPushButton("启动末端系统"); stop_ = new QPushButton("停止末端系统");
   start_->setObjectName("armStart"); stop_->setObjectName("armStop");
-  session->addWidget(start_, 0, 0); session->addWidget(stop_, 0, 1); layout->addLayout(session);
+  stop_->setStyleSheet(
+    "QPushButton { background:#facc15; color:#422006; border:1px solid #ca8a04; font-weight:600; }"
+    "QPushButton:hover { background:#eab308; }"
+    "QPushButton:disabled { background:#fef3c7; color:#92774e; border-color:#e8d9a8; }");
+  emergencyStop_ = new QPushButton("机械臂急停（软件）");
+  emergencyStop_->setObjectName("armEmergencyStop");
+  emergencyStop_->setStyleSheet(
+    "QPushButton { background:#c93434; color:#ffffff; border:1px solid #b82929; font-weight:600; }"
+    "QPushButton:hover { background:#b82929; }"
+    "QPushButton:disabled { background:#a76c6c; color:#f6dcdc; border-color:#a76c6c; }");
+  session->addWidget(start_, 0, 0); session->addWidget(stop_, 0, 1);
+  session->addWidget(emergencyStop_, 1, 0, 1, 2);
+  layout->addLayout(session);
+  armStopStatus_ = new QLabel;
+  armStopStatus_->setObjectName("armEmergencyStopStatus");
+  armStopStatus_->setStyleSheet("color:#b91c1c; font-weight:600;");
+  armStopStatus_->setWordWrap(true);
+  armStopStatus_->hide();
+  layout->addWidget(armStopStatus_);
+  connect(emergencyStop_, &QPushButton::clicked, this, [this] {
+    armStopPending_ = true;
+    armStopStatus_->setText("正在请求机械臂停止…");
+    armStopStatus_->show();
+    refresh();
+    ros_->emergencyStopArm();
+  });
+  connect(ros_, &RosAdapter::armEmergencyState, this, [this](bool stopped) {
+    if (!armStopPending_) {
+      if (!stopped) {
+        armStopStatus_->hide();
+      } else if (armStopStatus_->isHidden()) {
+        armStopStatus_->setText("机械臂软件急停保持中");
+        armStopStatus_->show();
+      }
+    }
+    refresh();
+  });
+  if (ros_->armEmergencyStopped()) {
+    armStopStatus_->setText("机械臂软件急停保持中");
+    armStopStatus_->show();
+  }
   graspControls_ = new QWidget; graspControls_->setObjectName("armGripperControls");
   auto *graspLayout = new QVBoxLayout(graspControls_);
   graspLayout->setContentsMargins(0, 0, 0, 0);
@@ -52,17 +92,17 @@ ArmPanel::ArmPanel(const DesktopConfig &config, RosAdapter *ros, bool offline, Q
     motionButtons_ << button; commands->addWidget(button, i/2, i%2);
   }
   graspLayout->addLayout(commands);
-  poseSettings_ = new QGroupBox(graspControls_);
+  poseSettings_ = new QGroupBox(this);
   poseSettings_->setObjectName("armPoseSettings");
   auto *poseLayout = new QVBoxLayout(poseSettings_);
-  saveHome_ = new QPushButton("保存当前为导航 Home", poseSettings_);
-  saveHome2_ = new QPushButton("保存当前为观察 Home2", poseSettings_);
+  saveHome_ = new QPushButton(poseSettings_);
+  saveHome2_ = new QPushButton(poseSettings_);
   saveHome_->setObjectName("armSaveHome");
   saveHome2_->setObjectName("armSaveHome2");
-  saveHome_->setToolTip("保存机械臂当前关节角，供导航收臂使用");
-  saveHome2_->setToolTip("保存机械臂当前关节角，供抓取观察和归位使用");
   connect(saveHome_, &QPushButton::clicked, this, [this] { savePose("home"); });
-  connect(saveHome2_, &QPushButton::clicked, this, [this] { savePose("home2"); });
+  connect(saveHome2_, &QPushButton::clicked, this, [this] {
+    savePose(selectedMode_ == "polish" ? "observation" : "home2");
+  });
   poseStatus_ = new QLabel(poseSettings_);
   poseStatus_->setObjectName("armPoseSaveStatus");
   poseStatus_->setWordWrap(true);
@@ -70,7 +110,6 @@ ArmPanel::ArmPanel(const DesktopConfig &config, RosAdapter *ros, bool offline, Q
   poseLayout->addWidget(saveHome_);
   poseLayout->addWidget(saveHome2_);
   poseLayout->addWidget(poseStatus_);
-  graspLayout->addWidget(poseSettings_);
   statusButton_ = new QPushButton("读取抓取状态");
   connect(statusButton_, &QPushButton::clicked, this, [this] { ros_->armCommand("status"); });
   graspLayout->addWidget(statusButton_);
@@ -78,14 +117,28 @@ ArmPanel::ArmPanel(const DesktopConfig &config, RosAdapter *ros, bool offline, Q
   auto *polishLayout = new QGridLayout(polishControls_);
   polishLayout->setContentsMargins(0, 0, 0, 0);
   polishRun_ = new QPushButton("开始打磨"); polishCancel_ = new QPushButton("安全取消打磨");
-  polishHome_ = new QPushButton("打磨头回 Home2");
+  polishSimulate_ = new QPushButton("模拟打磨");
+  polishSimulate_->setToolTip("识别板面并在上方走完整条轨迹，打磨头保持关闭");
+  polishHome_ = new QPushButton("回打磨 Home");
+  polishToolOn_ = new QPushButton("启动打磨头");
+  polishToolOff_ = new QPushButton("关闭打磨头");
   polishRun_->setObjectName("polishRun"); polishCancel_->setObjectName("polishCancel");
+  polishSimulate_->setObjectName("polishSimulate");
   polishHome_->setObjectName("polishHome");
-  polishLayout->addWidget(polishRun_, 0, 0); polishLayout->addWidget(polishCancel_, 0, 1);
-  polishLayout->addWidget(polishHome_, 1, 0); layout->addWidget(polishControls_);
+  polishToolOn_->setObjectName("polishToolOn");
+  polishToolOff_->setObjectName("polishToolOff");
+  polishLayout->addWidget(polishRun_, 0, 0); polishLayout->addWidget(polishSimulate_, 0, 1);
+  polishLayout->addWidget(polishHome_, 1, 0); polishLayout->addWidget(polishCancel_, 1, 1);
+  polishLayout->addWidget(polishToolOn_, 2, 0);
+  polishLayout->addWidget(polishToolOff_, 2, 1);
+  layout->addWidget(polishControls_);
   connect(polishRun_, &QPushButton::clicked, this, [this] { ros_->polishCommand("run"); });
+  connect(polishSimulate_, &QPushButton::clicked, this, [this] { ros_->polishCommand("simulate"); });
   connect(polishCancel_, &QPushButton::clicked, this, [this] { ros_->polishCommand("cancel"); });
   connect(polishHome_, &QPushButton::clicked, this, [this] { ros_->polishCommand("home"); });
+  connect(polishToolOn_, &QPushButton::clicked, this, [this] { setPolishToolEnabled(true); });
+  connect(polishToolOff_, &QPushButton::clicked, this, [this] { setPolishToolEnabled(false); });
+  layout->addWidget(poseSettings_);
   layout->addStretch();
   connect(start_, &QPushButton::clicked, this, [this] {
     if (!offline_ && !process_->running()) {
@@ -135,7 +188,26 @@ ArmPanel::ArmPanel(const DesktopConfig &config, RosAdapter *ros, bool offline, Q
     statusAge_.start();
     refresh();
   });
-  connect(ros_, &RosAdapter::requestFinished, this, [this](const QString &operation, bool, const QString &detail) {
+  connect(ros_, &RosAdapter::requestFinished, this, [this](const QString &operation, bool ok, const QString &detail) {
+    if (operation == "arm_emergency_stop") {
+      armStopPending_ = false;
+      armStopStatus_->setText(ok ? detail : "机械臂停止未确认。" + detail);
+      armStopStatus_->show();
+      refresh();
+      return;
+    }
+    if (operation == "polish_tool_on" || operation == "polish_tool_off") {
+      const bool enabled = operation == "polish_tool_on";
+      const bool display = !enabled || !polishToolOffPending_;
+      if (enabled) polishToolOnPending_ = false;
+      else polishToolOffPending_ = false;
+      if (display && selectedMode_ == "polish" && !stopping_ &&
+          statusAge_.isValid() && statusAge_.elapsed() <= statusTimeoutMs) {
+        status_->setText(detail);
+      }
+      refresh();
+      return;
+    }
     if (!pendingPoseTool_.isEmpty() && operation == "arm_pose/" + pendingPoseTool_) {
       if (pendingPoseTool_ == selectedMode_ && !stopping_ &&
           statusAge_.isValid() && statusAge_.elapsed() <= statusTimeoutMs) {
@@ -167,6 +239,14 @@ void ArmPanel::savePose(const QString &pose) {
   ros_->saveArmPose(tool, pose);
 }
 
+void ArmPanel::setPolishToolEnabled(bool enabled) {
+  if (enabled) polishToolOnPending_ = true;
+  else polishToolOffPending_ = true;
+  status_->setText(enabled ? "正在请求启动打磨头…" : "正在请求关闭打磨头…");
+  refresh();
+  ros_->setPolishToolEnabled(enabled);
+}
+
 void ArmPanel::refresh() {
   const bool running = process_->running();
   const bool fresh = !stopping_ && statusAge_.isValid() && statusAge_.elapsed() <= statusTimeoutMs;
@@ -175,23 +255,38 @@ void ArmPanel::refresh() {
   const bool polish = mode == "polish";
   const bool gripper = !mode.isEmpty() && !polish;
   const bool available = !offline_ && fresh && ready_ && !conflict;
-  const bool writes = available && controlEnabled_;
+  const bool armStopActive = ros_->armEmergencyStopped() || armStopPending_;
+  const bool writes = available && controlEnabled_ && !armStopActive;
   selected_->setText("当前末端：" + (conflict ? QString("检测冲突") : toolNames.value(mode, "未检测")));
   status_->setStyleSheet(conflict ? "color:#b91c1c; font-weight:600;" : QString());
   start_->setEnabled(!offline_ && !running && !fresh);
   stop_->setEnabled(!offline_ && running && !stopping_);
+  emergencyStop_->setEnabled(!offline_ && !armStopPending_);
   graspControls_->setVisible(gripper);
   polishControls_->setVisible(polish);
-  if (gripper) poseSettings_->setTitle(toolNames.value(mode) + "位姿设置");
-  saveHome_->setEnabled(gripper && writes && pendingPoseTool_.isEmpty());
-  saveHome2_->setEnabled(gripper && writes && pendingPoseTool_.isEmpty());
+  poseSettings_->setVisible(gripper || polish);
+  if (gripper || polish) {
+    poseSettings_->setTitle(toolNames.value(mode) + "位姿设置");
+    saveHome_->setText(polish ? "保存当前为打磨 Home" : "保存当前为导航 Home");
+    saveHome2_->setText(polish ? "保存当前为打磨观察位" : "保存当前为观察 Home2");
+    saveHome_->setToolTip(polish ? "保存当前关节角，供打磨回位和导航收臂使用" :
+                                  "保存机械臂当前关节角，供导航收臂使用");
+    saveHome2_->setToolTip(polish ? "保存当前关节角，供打磨前拍照定位使用" :
+                                   "保存机械臂当前关节角，供抓取观察和归位使用");
+  }
+  const bool canSave = writes && pendingPoseTool_.isEmpty();
+  saveHome_->setEnabled((gripper || polish) && canSave);
+  saveHome2_->setEnabled((gripper || polish) && canSave);
   statusButton_->setEnabled(gripper && available);
   target_->setEnabled(gripper && available);
   setTarget_->setEnabled(gripper && writes);
   for (auto *button : motionButtons_) button->setEnabled(gripper && writes);
-  polishRun_->setEnabled(polish && writes);
-  polishHome_->setEnabled(polish && writes);
-  polishCancel_->setEnabled(polish && available);
+  polishRun_->setEnabled(polish && canSave);
+  polishSimulate_->setEnabled(polish && canSave);
+  polishHome_->setEnabled(polish && canSave);
+  polishCancel_->setEnabled(polish && available && !armStopActive);
+  polishToolOn_->setEnabled(polish && writes && !polishToolOnPending_ && !polishToolOffPending_);
+  polishToolOff_->setEnabled(polish && !offline_ && !polishToolOffPending_);
   if (stopping_) status_->setText("正在停止末端系统…");
   else if (!fresh && statusAge_.isValid()) status_->setText("末端管理器状态已超时");
   else if (!fresh && running) status_->setText("等待末端管理器状态…");

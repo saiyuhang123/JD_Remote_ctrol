@@ -30,7 +30,8 @@ class InspectionClient:
     MultiThreadedExecutor while this worker waits on futures.
     """
 
-    def __init__(self, node, store, callback_group=None, pose_provider=None, motion_pose_provider=None):
+    def __init__(self, node, store, callback_group=None, pose_provider=None,
+                 motion_pose_provider=None, motion_pose_source='odom→base_link'):
         from hk_camera.srv import CapturePicture, PTZPreset
         from ocr_interfaces.srv import RecognizeImage
 
@@ -61,7 +62,8 @@ class InspectionClient:
             node.get_parameter("inspection_default_prompt").value).strip() or DIGITAL_METER_PROMPT
         self.ptz_lease = PtzInspectionLease(node, self._call, self._check_control, self.service_timeout, callback_group)
         from .ptz_sequence import PtzShotSequence
-        self.sequence = PtzShotSequence(self, callback_group, pose_provider, motion_pose_provider)
+        self.sequence = PtzShotSequence(self, callback_group, pose_provider,
+                                        motion_pose_provider, motion_pose_source)
 
     def _check_control(self, flags):
         if flags is not None and flags.cancel_requested:

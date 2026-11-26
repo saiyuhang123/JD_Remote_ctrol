@@ -18,6 +18,8 @@ export DEEPSEEK_API_KEY
 ros2 run voice_client voice_client --ros-args -p device:=plughw:1,0 -p max_record_seconds:=60.0
 ```
 
+桌面端 `desktop_ui/scripts/run.sh` 默认通过 `voice_deepseek.launch.py` 启动或复用语音识别、大脑和播放器，形成语音输入 → 大脑决策 → 语音回答的完整链路。启动器按 `/voice_client`、`/brain_node`、`/tts_node` 分别检测已有实例，只启动缺失组件；`start_voice`、`start_brain`、`start_speaker` launch 参数也可用于手动选择性启动。大脑模型和决策参数继续读取 `kybot_brain/config/brain.yaml`。
+
 其他终端先 source `/opt/ros/humble/setup.bash` 和本工作区的 `install/setup.bash`。
 已有的 `robot_common` 等 audio_player 依赖需要预先构建。
 

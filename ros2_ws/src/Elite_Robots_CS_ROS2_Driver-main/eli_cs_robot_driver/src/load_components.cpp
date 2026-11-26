@@ -20,10 +20,11 @@ int main(int argc, char **argv) {
     rclcpp::executors::SingleThreadedExecutor exec;
     rclcpp::NodeOptions options;
 
-    auto dashboard_node = std::make_shared<ELITE_CS_ROBOT_ROS_DRIVER::DashboardClient>(options);
+    auto arm_stop_latched = std::make_shared<std::atomic_bool>(false);
+    auto dashboard_node = std::make_shared<ELITE_CS_ROBOT_ROS_DRIVER::DashboardClient>(options, arm_stop_latched);
     exec.add_node(dashboard_node);
 
-    auto script_node = std::make_shared<ELITE_CS_ROBOT_ROS_DRIVER::ScriptNode>(options);
+    auto script_node = std::make_shared<ELITE_CS_ROBOT_ROS_DRIVER::ScriptNode>(options, arm_stop_latched);
     exec.add_node(script_node);
 
     // spin will block until work comes in, execute work as it becomes available, and keep blocking.

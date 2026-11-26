@@ -421,14 +421,13 @@ void MainWindow::refreshOdometrySource() {
   const bool fastlio = profile().backend == "fastlio";
   const bool kybot = config_.robotPlatform == "kybot";
   const bool selectable = fastlio && profile().navigation && !profile().mapping && !kybot;
-  const QString source = kybot && fastlio && profile().navigation ? QString("wheel_imu") :
-      (selectable ? fastlioNavigationOdomSource_ : (fastlio ? QString("lio") : QString("wheel_imu")));
+  const QString source = selectable ? fastlioNavigationOdomSource_ : (fastlio ? QString("lio") : QString("wheel_imu"));
   const QSignalBlocker block(odom_);
   odom_->setCurrentText(source);
   odom_->setEnabled(selectable && !process_->running() && !saver_->busy());
   QString description;
   if (kybot && fastlio && profile().navigation) {
-    description = "KYBOT 固定使用 YHS 轮速 + IMU 的 EKF，FAST-LIO 提供地图定位修正。";
+    description = "KYBOT 固定使用 FAST-LIO 自身 odom → base_link 和 /Odometry，不启动或依赖 EKF。";
   } else if (!selectable) {
     description = fastlio ? "当前建图流程固定使用雷达 + IMU，无需切换。"
                           : "当前流程固定使用底盘 + IMU 融合，无需切换。";

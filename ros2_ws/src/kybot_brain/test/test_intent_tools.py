@@ -16,26 +16,26 @@ SOURCE = Path(__file__).resolve().parents[1] / 'kybot_brain/tools.py'
 BRAIN_SOURCE = SOURCE.with_name('brain_node.py')
 ROUTING_NAMES = {'select_category'}
 EXPECTED_CATEGORIES = {
-    'query': {'list_waypoints', 'get_battery', 'get_nearby_point', 'get_gas',
+    'query': {'list_waypoints', 'get_battery', 'get_nearby_point',
               'get_recent_detections', 'get_mission_status'},
     'navigate': {'goto_waypoint', 'navigate_and_wait', 'run_route', 'return_home',
-                 'cancel_mission', 'approach', 'retreat'},
+                 'cancel_mission', 'retreat'},
     'observe': {'capture_photo', 'recognize_text', 'look_at', 'get_ptz_pose',
                 'get_recent_detections'},
     'manipulate': {'grasp', 'grasp_target', 'place', 'release_object', 'arm_open',
                    'arm_home', 'stow_arm', 'arm_ready', 'pick_and_return',
-                   'polish', 'stop_polish', 'set_gas_detector'},
+                   'polish', 'stop_polish'},
 }
 OLD_NAMES = {
     'list_waypoints', 'goto_waypoint', 'run_route', 'navigate_and_wait',
-    'approach', 'retreat', 'grasp', 'place', 'arm_home', 'arm_open',
+    'retreat', 'grasp', 'place', 'arm_home', 'arm_open',
     'arm_ready', 'polish', 'cancel_mission', 'get_mission_status', 'capture_photo',
 }
 NEW_NAMES = {
-    'get_robot_status', 'get_battery', 'get_nearby_point', 'get_gas',
+    'get_robot_status', 'get_battery', 'get_nearby_point',
     'get_recent_detections', 'recognize_text', 'get_ptz_pose', 'look_at',
     'return_home', 'stop_now', 'grasp_target', 'release_object', 'stow_arm',
-    'stop_polish', 'pick_and_return', 'say', 'set_gas_detector',
+    'stop_polish', 'pick_and_return', 'say',
 }
 
 
@@ -112,6 +112,7 @@ def module():
     namespace = {'__name__': 'pure_intent_tools',
                  'PatrolStatus': NS(**{key: i for i, key in enumerate(states)}),
                  'Twist': Twist, 'String': Message, 'Bool': Message, 'Odometry': Message,
+                 'OperatorHeartbeat': Message, 'InspectPoint': NS(Goal=Message),
                  'find_waypoint': lambda points, name: next(
                      (p for p in points if p.name == name), None)}
     for name in ('Trigger', 'SetBool', 'ControlRun', 'RecognizeText',
@@ -122,9 +123,14 @@ def module():
     return NS(**namespace)
 
 
-def odometry(frame='map', x=0.0, y=0.0):
-    return NS(header=NS(frame_id=frame, stamp=NS(sec=0, nanosec=0)),
-              pose=NS(pose=NS(position=NS(x=x, y=y, z=0.0))), twist=NS(twist=Twist()))
+def odometry(frame='map', x=0.0, y=0.0, stamp_ns=0, speed=0.0):
+    seconds, nanos = divmod(stamp_ns, 1_000_000_000)
+    twist = Twist()
+    twist.linear.x = speed
+    return NS(header=NS(frame_id=frame, stamp=NS(sec=seconds, nanosec=nanos)),
+              pose=NS(pose=NS(position=NS(x=x, y=y, z=0.0),
+                              orientation=NS(x=0.0, y=0.0, z=0.0, w=1.0))),
+              twist=NS(twist=twist))
 
 
 @pytest.fixture
@@ -140,21 +146,28 @@ def executor(module):
     instance._logger = NS(info=lambda *a: None, warn=lambda *a: None)
     instance._audit = lambda *a: None
     instance._interrupt_check = lambda: False
+    instance._set_waiting = lambda _active: None
     instance._timeout = instance._arm_timeout = 0.01
+    instance._nav_timeout = 0.1
     instance._owner_session_id = 'test'
-    instance._approach_ok = True
+    instance._operator_task_active = threading.Event()
+    instance._operator_lease = threading.Event()
+    instance._retreat_speed = 0.1
     instance._arm_stowed = True
     instance._arm_confirmed_at = time.monotonic()
-    instance._filtered_odom = (odometry(), time.monotonic())
+    instance._base_odom_topic = '/odom'
+    instance._base_odom = (odometry(), time.monotonic(), 0)
+    instance._localization_odom = None
     instance._stationary_since = time.monotonic() - 1.0
     instance._tf_buffer = None
-    instance._battery = instance._gas = instance._gas_status = None
+    instance._battery = None
     instance._detections = deque(maxlen=20)
     instance._load = lambda: [NS(name='出发点', pose={'x': 0.0, 'y': 0.0})]
-    for name in ('_stop_pub', '_estop_pub', '_say_pub', '_target_pub', '_cmd_vel_pub'):
+    for name in ('_stop_pub', '_estop_pub', '_say_pub', '_target_pub'):
         setattr(instance, name, Publisher())
     for name in ('_cancel_cli', '_polish_cancel_cli', '_grasp_cli', '_arm_home_cli',
-                 '_arm_open_cli', '_gas_cli', '_ocr_cli', '_capture_cli',
+                 '_arm_home_state_cli', '_polish_home_cli',
+                 '_arm_open_cli', '_ocr_cli', '_capture_cli',
                  '_ptz_get_cli', '_ptz_set_cli'):
         setattr(instance, name, Client())
     return instance
@@ -188,10 +201,10 @@ def schema_names(schemas):
     return {schema['function']['name'] for schema in schemas}
 
 
-def tool_call(name, **arguments):
+def tool_call(tool_name, **arguments):
     return {'role': 'assistant', 'content': None, 'tool_calls': [{
-        'id': 'call_' + name, 'type': 'function',
-        'function': {'name': name, 'arguments': json.dumps(arguments)}}]}
+        'id': 'call_' + tool_name, 'type': 'function',
+        'function': {'name': tool_name, 'arguments': json.dumps(arguments)}}]}
 
 
 def scripted_llm(brain, responses):
@@ -209,9 +222,9 @@ def scripted_llm(brain, responses):
 
 def test_all_schema_names_and_parameter_shapes(module):
     schemas = module.TOOL_SCHEMAS
-    assert len(OLD_NAMES | NEW_NAMES) == 32
-    assert len(schemas) == 33
-    assert schema_names(schemas) == OLD_NAMES | NEW_NAMES | ROUTING_NAMES
+    expected = OLD_NAMES | NEW_NAMES | ROUTING_NAMES
+    assert len(schemas) == len(expected)
+    assert schema_names(schemas) == expected
     assert json.loads(json.dumps(schemas, ensure_ascii=False)) == schemas
     for schema in schemas:
         assert schema['type'] == 'function'
@@ -241,10 +254,9 @@ def test_safety_mapping_and_no_robot_joint_pose_velocity_coordinates(module):
                                      'velocity', 'speed', 'coordinates'}
         if name in NEW_NAMES and name != 'look_at':
             assert not set(properties) & {'pan', 'tilt', 'angle'}
-    # 旧approach/retreat距离参数保留，新增底盘/机械臂工具均不接收距离。
     assert module.TOOL_SAFETY['stop_now'] == 'motion'
     assert all(module.TOOL_SAFETY[n] == 'read' for n in (
-        'get_robot_status', 'get_battery', 'get_nearby_point', 'get_gas',
+        'get_robot_status', 'get_battery', 'get_nearby_point',
         'get_recent_detections', 'recognize_text', 'get_ptz_pose', 'look_at'))
     assert all(module.TOOL_SAFETY[n] == 'actuation' for n in (
         'grasp_target', 'release_object', 'stow_arm', 'stop_polish', 'pick_and_return'))
@@ -254,7 +266,7 @@ def test_safety_mapping_and_no_robot_joint_pose_velocity_coordinates(module):
 def test_mode_filters_cover_new_tools(module, mode):
     names = {s['function']['name'] for s in module.tool_schemas_for_mode(mode)}
     if mode == 'polish':
-        assert not names & {'grasp_target', 'release_object', 'place', 'approach',
+        assert not names & {'grasp_target', 'release_object', 'place', 'retreat',
                             'arm_ready', 'pick_and_return', 'grasp', 'arm_open'}
         assert {'polish', 'stop_polish'} <= names
     else:
@@ -265,7 +277,7 @@ def test_mode_filters_cover_new_tools(module, mode):
 @pytest.mark.parametrize('name', [
     'grasp', 'place', 'arm_home', 'arm_open', 'arm_ready', 'polish',
     'grasp_target', 'release_object', 'stow_arm', 'stop_polish',
-    'pick_and_return', 'set_gas_detector'])
+    'pick_and_return'])
 def test_busy_actuation_rejected_before_any_handler(module, executor, name):
     executor._status_provider = lambda: NS(state=module.PatrolStatus.NAVIGATING, active=True)
     setattr(executor, '_tool_' + name, lambda **kw: pytest.fail('must not dispatch'))
@@ -292,7 +304,7 @@ def test_stop_now_bypasses_busy_state_and_execution_lock(module, executor):
     assert executor._cancel_cli.requests[0].run_id == 'run'
     assert executor._polish_cancel_cli.requests
     executor._publish_vel(0.1)
-    assert executor._cmd_vel_pub.messages[-1].linear.x == 0.0
+    assert executor._stop_pub.messages[-1].linear.x == 0.0
 
 
 def test_stop_does_not_depend_on_status_or_cancel_availability(executor):
@@ -365,17 +377,70 @@ def test_stow_service_offline_and_timeout_fail(executor, ready, pending):
         assert executor._arm_home_cli.removed
 
 
-def test_actuation_requires_fresh_stationary_odometry(executor):
-    executor._filtered_odom = (odometry(), time.monotonic() - 1)
-    assert '未通过新鲜里程计确认' in executor.execute('stow_arm', {})
-    executor._filtered_odom = (odometry(), time.monotonic())
+def test_localization_alone_cannot_authorize_actuation(executor):
+    executor._base_odom = (odometry(), time.monotonic() - 1, 0)
+    executor._on_localization_odom(odometry())
+    assert '缺少新鲜有效的底盘里程计' in executor.execute('stow_arm', {})
+    assert not executor._arm_home_cli.requests
+    assert executor._get_base_odom() is None
+
+
+def test_wheel_feedback_confirms_stop_and_rejects_stale_samples(executor, monkeypatch):
+    now = 100.0
+    node_clock = NS(now=lambda: NS(nanoseconds=round(now * 1e9)))
+    executor._node = NS(get_clock=lambda: node_clock)
+    monkeypatch.setitem(executor._on_base_odom.__globals__, 'time', NS(monotonic=lambda: now))
+    executor._base_odom = None
+    executor._stationary_since = None
+    for now in (100.0, 100.2, 100.4, 100.6):
+        executor._on_base_odom(odometry(stamp_ns=round(now * 1e9)))
+    assert '底盘停稳: 已确认' in executor.execute('get_robot_status', {})
+    assert executor._get_base_odom() is not None
+    now = 100.7
+    executor._on_base_odom(odometry(stamp_ns=round(now * 1e9), speed=0.12))
+    executor._on_localization_odom(odometry())
+    assert '底盘仍在移动' in executor.execute('stow_arm', {})
+    now = 101.1
+    executor._on_base_odom(odometry(stamp_ns=100_600_000_000))
+    assert '缺少新鲜有效的底盘里程计' in executor.execute('stow_arm', {})
+
+
+def test_arm_status_and_preflight_use_live_feedback(executor):
+    message = '实时关节反馈显示机械臂未在导航 Home'
+    executor._arm_home_state_cli = Client(NS(success=False, message=message))
+    assert message in executor.execute('get_robot_status', {})
+    assert '实时收臂确认' in executor.execute('grasp_target', {})
+    assert not executor._grasp_cli.requests
     executor._arm_stowed = None
-    assert '收臂确认' in executor.execute('grasp_target', {})
+    executor._arm_home_state_cli = Client(NS(success=True, message='实时反馈已在 Home'))
+    assert '实时反馈已在 Home' in executor.execute('get_robot_status', {})
+    assert '抓取成功' in executor.execute('grasp_target', {})
+
+
+@pytest.mark.parametrize('tool', ['grasp', 'grasp_target'])
+@pytest.mark.parametrize('success', [True, False])
+def test_grasp_dispatches_only_arm_action(executor, tool, success):
+    executor._grasp_cli = Client(NS(success=success, message='抓取服务回执'))
+    result = executor.execute(tool, {})
+    assert ('抓取成功' if success else '抓取失败') in result
+    assert len(executor._grasp_cli.requests) == 1
+    assert not executor._stop_pub.messages
+    assert executor.execute('approach', {}) == '未知工具: approach'
+
+
+def test_unconfirmed_holding_is_not_reported_as_grasp_success(executor):
+    executor._grasp_cli = Client(NS(success=True, message='闭合、退回和归位已完成（夹持结果未知）'))
+    result = executor.execute('grasp', {})
+    assert '抓取动作已完成' in result
+    assert '夹持结果未知' in result
+    assert '抓取成功' not in result
 
 
 def test_target_class_is_published_before_grasp(executor, monkeypatch):
     monkeypatch.setitem(sys.modules, 'rclpy.duration', NS(Duration=lambda **kw: NS(**kw)))
     def call(client, request, service, **kw):
+        if service == '/yolo_grasp/at_home':
+            return NS(success=True, message='已在 Home')
         assert executor._target_pub.messages[-1].data == 'apple'
         assert service == '/yolo_grasp/grasp_hold'
         return NS(success=True, message='已抓到')
@@ -385,14 +450,16 @@ def test_target_class_is_published_before_grasp(executor, monkeypatch):
 
 def test_missing_target_subscriber_aborts_grasp(executor):
     executor._target_pub.get_subscription_count = lambda: 0
-    executor._call = lambda *a, **kw: pytest.fail('must not grasp')
     assert '未设置类别，未抓取' in executor.execute('grasp_target', {'target_class': 'apple'})
+    assert not executor._grasp_cli.requests
 
 
 @pytest.mark.parametrize('failed_step', ['抓取', '收臂确认', '返回出发点', None])
 def test_pick_and_return_stops_at_first_real_failure(executor, failed_step):
     calls = []
     def call(client, request, service, **kw):
+        if service == '/yolo_grasp/at_home':
+            return NS(success=True, message='已在 Home')
         step = '抓取' if service.endswith('grasp_hold') else '收臂确认'
         calls.append(step)
         return NS(success=step != failed_step, message='服务实际回执')
@@ -419,14 +486,14 @@ def test_missing_exact_home_point_is_not_guessed(executor, name):
 def test_nearby_point_returns_name_and_distance_only(executor):
     executor._load = lambda: [NS(name='近点', pose={'x': 0, 'y': 0}),
                              NS(name='远点', pose={'x': 30, 'y': 40})]
-    executor._filtered_odom = (odometry(x=3, y=4), time.monotonic())
+    executor._on_localization_odom(odometry(x=3, y=4))
     result = executor.execute('get_nearby_point', {})
     assert '近点' in result and '5.00米' in result
     assert '3' not in result and '4' not in result
 
 
 def test_nearby_point_refuses_incomparable_frames(executor):
-    executor._filtered_odom = (odometry(frame='odom'), time.monotonic())
+    executor._on_localization_odom(odometry(frame='odom'))
     assert '无法把定位变换' in executor.execute('get_nearby_point', {})
 
 
@@ -442,8 +509,7 @@ def test_event_cache_is_bounded_and_does_not_return_coordinates(executor):
 
 @pytest.mark.parametrize('name', sorted(NEW_NAMES))
 def test_all_new_tools_return_readable_strings(executor, name):
-    arguments = {'look_at': {'pan': 0, 'tilt': 0}, 'say': {'text': '测试'},
-                 'set_gas_detector': {'enabled': True}}
+    arguments = {'look_at': {'pan': 0, 'tilt': 0}, 'say': {'text': '测试'}}
     executor._call = lambda *a, **kw: None
     executor._start_point = lambda *a, **kw: '导航不可用'
     result = executor.execute(name, arguments.get(name, {}))
@@ -485,6 +551,12 @@ def test_constructor_wires_requested_topics_and_services(module, monkeypatch):
         def get_logger(self):
             return NS(warn=lambda *a: None)
 
+        def get_clock(self):
+            return NS(now=lambda: NS(to_msg=lambda: None))
+
+        def create_timer(self, period, callback):
+            return NS(period=period, callback=callback)
+
         def create_client(self, kind, name):
             services.add(name)
             return Client()
@@ -499,11 +571,11 @@ def test_constructor_wires_requested_topics_and_services(module, monkeypatch):
     instance = module.ToolExecutor(Node(), 'whitelist.yaml', lambda: None,
                                    audit_file='unused/audit.jsonl')
     assert instance._category is None
-    assert {'/battery_status', '/gas_detector/data', '/gas_detector/status',
-            '/odometry/filtered', '/detection_events', '/tts_say', '/cmd_vel',
-            '/emergency_stop', '/yolo/target_class'} <= topics
+    assert {'/battery_status',
+            '/odom', '/odometry/filtered', '/Odometry', '/detection_events', '/tts_say', '/cmd_vel',
+            '/emergency_stop', '/yolo/target_class', '/patrol/operator_heartbeat'} <= topics
     assert {'/ocr/recognize', '/ptz/get_pose', '/ptz/set_pose',
-            '/gas_detector/set_enabled', '/yolo_grasp/stow'} <= services
+            '/yolo_grasp/stow', '/yolo_grasp/at_home'} <= services
     assert len(instance._subscriptions) == 6
 
 
@@ -514,19 +586,11 @@ def test_battery_percentage_and_real_driver_charging_enum(executor, charge, desc
     assert '72.5%' in result and description in result
 
 
-def test_gas_reading_age_scaling_and_switch_ack_are_explicit(executor):
-    executor._on_gas(Message(data=json.dumps({'value_scaled': 15, 'raw_value': 150,
-        'unit': 'ppm', 'state': 'high_alarm', 'decimal_scaling_verified': False})))
-    result = executor.execute('get_gas', {})
-    assert '15 ppm' in result and '150' in result and '未验证' in result and '秒前' in result
-    executor._call = lambda *a, **kw: NS(success=True, message='Acquisition requested')
-    assert '请求已受理' in executor.execute('set_gas_detector', {'enabled': True})
-
-
 @pytest.mark.parametrize('service', ['/yolo_grasp/open', '/elite_polish/cancel'])
 def test_release_and_polish_cancel_do_not_claim_success_on_false(executor, service):
     executor._mode = 'polish' if 'polish' in service else 'twofinger'
-    executor._call = lambda *a, **kw: NS(success=False, message='未确认')
+    executor._call = lambda _client, _request, name, **kw: NS(
+        success=name == '/yolo_grasp/at_home', message='服务回执')
     name = 'stop_polish' if 'polish' in service else 'release_object'
     result = executor.execute(name, {})
     assert '失败' in result and '成功' not in result
@@ -543,7 +607,6 @@ def test_read_tools_remain_available_while_busy(module, executor):
     executor._execution_lock.acquire()
     try:
         assert '任务状态: 导航中' in executor.execute('get_robot_status', {})
-        assert '尚未收到' in executor.execute('get_gas', {})
     finally:
         executor._execution_lock.release()
 
@@ -602,10 +665,9 @@ def test_unselected_turn_exposes_only_always_on(module, brain, mode):
 
 
 @pytest.mark.parametrize('mode', ['twofinger', 'softtouch', 'linkerhand', 'polish'])
-@pytest.mark.parametrize('category,gripper_count,polish_count', [
-    ('query', 10, 10), ('navigate', 11, 9), ('observe', 9, 9), ('manipulate', 14, 9)])
+@pytest.mark.parametrize('category', EXPECTED_CATEGORIES)
 def test_selected_turn_exposes_exact_category_and_lists_available_tools(
-        module, executor, brain, mode, category, gripper_count, polish_count):
+        module, executor, brain, mode, category):
     executor._mode = brain._end_effector_mode = mode
     calls = scripted_llm(brain, [tool_call('select_category', category=category),
                                  {'role': 'assistant', 'content': '已切换'}])
@@ -615,7 +677,7 @@ def test_selected_turn_exposes_exact_category_and_lists_available_tools(
     expected -= hidden
     schemas = brain._schemas_for_turn()
     assert executor._category == brain._category == category
-    assert len(schemas) == (polish_count if mode == 'polish' else gripper_count)
+    assert len(schemas) == len(expected)
     assert calls[0][1] == set(module.ALWAYS_ON_TOOLS)
     assert calls[1][1] == schema_names(schemas) == expected
     result = next(msg['content'] for msg in calls[1][0] if msg['role'] == 'tool')
@@ -689,4 +751,139 @@ def test_polish_manipulate_never_exposes_gripper_tools(module, brain):
     brain._handle('准备打磨')
     assert not calls[-1][1] & module.GRIPPER_ONLY_TOOLS
     assert calls[-1][1] == set(module.ALWAYS_ON_TOOLS) | {
-        'arm_home', 'stow_arm', 'polish', 'stop_polish', 'set_gas_detector'}
+        'arm_home', 'stow_arm', 'polish', 'stop_polish'}
+
+
+class FakePointAction:
+    def __init__(self, accepted=True):
+        self.result_future = Future()
+        self.goal_future = Future()
+        self.handle = NS(accepted=accepted, get_result_async=lambda: self.result_future,
+                         cancel_goal_async=lambda: None)
+        self.goal_future.set_result(self.handle)
+
+    def wait_for_server(self, timeout_sec):
+        return True
+
+    def send_goal_async(self, goal):
+        self.goal = goal
+        return self.goal_future
+
+
+def operator_fixture(executor, accepted=True):
+    executor._operator_pub = Publisher()
+    executor._node = NS(get_clock=lambda: NS(now=lambda: NS(to_msg=lambda: None)))
+    executor._point_action = FakePointAction(accepted)
+    executor._active_map = lambda: NS(map_id='map', revision=1)
+    waypoint = NS(name='当前点', action='', capture=False, ptz_preset=0,
+                  recognition_prompt='', point_id='point', revision=1,
+                  pose={'x': 1.0, 'y': 2.0, 'yaw': 0.0})
+    return waypoint
+
+
+def test_voice_point_action_keeps_matching_heartbeat_until_real_result(executor):
+    waypoint = operator_fixture(executor)
+    result = executor._start_point(waypoint, wait=False, pure_nav=True)
+    assert '任务已启动' in result
+    assert executor._operator_task_active.is_set()
+    assert executor._point_action.goal.owner_session_id == 'test'
+    message = executor._operator_pub.messages[-1]
+    assert message.session_id == 'test' and message.client_id == 'kybot_brain'
+    assert message.enabled
+    executor._point_action.result_future.set_result(NS(result=NS()))
+    assert not executor._operator_task_active.is_set()
+    assert not executor._operator_pub.messages[-1].enabled
+
+
+def test_voice_point_action_rejection_clears_heartbeat(executor):
+    waypoint = operator_fixture(executor, accepted=False)
+    assert executor._start_point(waypoint, wait=False, pure_nav=True) == '导航目标被拒绝'
+    assert not executor._operator_task_active.is_set()
+    assert not executor._operator_pub.messages[-1].enabled
+
+
+def test_voice_point_action_exception_clears_heartbeat(executor):
+    waypoint = operator_fixture(executor)
+    executor._point_action.send_goal_async = lambda _goal: (_ for _ in ()).throw(
+        RuntimeError('send failed'))
+    with pytest.raises(RuntimeError, match='send failed'):
+        executor._start_point(waypoint, wait=False, pure_nav=True)
+    assert not executor._operator_task_active.is_set()
+    assert not executor._operator_pub.messages[-1].enabled
+
+
+@pytest.mark.parametrize('action', ['none', 'grasp'])
+def test_saved_ui_point_uses_patrol_goal(executor, action):
+    waypoint = operator_fixture(executor)
+    waypoint.action = action
+    executor._load = lambda: [waypoint]
+    assert '任务已启动' in executor.execute('goto_waypoint', {'name': waypoint.name})
+    goal = executor._point_action.goal
+    assert (goal.point_id, goal.point_revision, goal.action) == ('point', 1, action)
+    assert '语音导航任务尚未结束' in executor.execute('grasp', {})
+    assert not executor._grasp_cli.requests
+    assert not executor._stop_pub.messages
+
+
+def test_navigation_wait_succeeds_without_repeating_saved_action(executor):
+    waypoint = operator_fixture(executor)
+    waypoint.action = 'grasp'
+    executor._load = lambda: [waypoint]
+    executor._point_action.result_future.set_result(NS(result=NS(success=True, message='')))
+    result = executor.execute('navigate_and_wait', {'name': waypoint.name})
+    assert '已到达“当前点”并确认停稳' in result
+    goal = executor._point_action.goal
+    assert not goal.point_id and not goal.action
+    assert not executor._operator_task_active.is_set()
+
+
+def test_route_stops_on_dispatch_failure(executor):
+    waypoint = operator_fixture(executor)
+    executor._load = lambda: [waypoint]
+    executor._point_action.wait_for_server = lambda **_: False
+    result = executor.execute('run_route', {'names': [waypoint.name, waypoint.name]})
+    assert '任务在“当前点”中止。导航服务未就绪' == result
+
+
+def test_failed_navigation_stops_following_grasp_in_same_turn(brain, executor):
+    waypoint = operator_fixture(executor)
+    executor._load = lambda: [waypoint]
+    executor._point_action.result_future.set_result(
+        NS(result=NS(success=False, message='Nav2 未确认停稳')))
+    requested = tool_call('navigate_and_wait', name=waypoint.name)
+    requested['tool_calls'].extend(tool_call('grasp_target')['tool_calls'])
+    calls = scripted_llm(brain, [requested])
+    brain._handle('去当前点抓苹果')
+    assert len(calls) == 1
+    assert '前往“当前点”失败' in brain.replies[0]
+    assert not executor._grasp_cli.requests
+    assert brain._messages[-1]['content'] == '导航未完成，后续操作已中止。'
+
+
+def test_voice_cancels_late_goal_acceptance(executor):
+    waypoint = operator_fixture(executor)
+    action = executor._point_action
+    action.goal_future = Future()
+    canceled = []
+    action.handle.cancel_goal_async = lambda: canceled.append(True)
+    executor._wait_future = lambda future, _timeout: future.done()
+    result = executor._start_point(waypoint)
+    assert '受理超时' in result
+    assert executor._operator_task_active.is_set()
+    assert not executor._operator_pub.messages[-1].enabled
+    action.goal_future.set_result(action.handle)
+    assert canceled == [True]
+    assert executor._operator_task_active.is_set()
+    action.result_future.set_result(NS(result=NS(success=False)))
+    assert not executor._operator_task_active.is_set()
+
+
+def test_prompt_fetches_waypoints_without_holding_conversation_lock(brain):
+    def refresh():
+        assert not brain._lock.locked()
+        return '当前点位白名单'
+
+    brain._build_system_prompt = refresh
+    calls = scripted_llm(brain, [{'role': 'assistant', 'content': '已收到'}])
+    brain._handle('检查点位')
+    assert calls[0][0][0]['content'] == '当前点位白名单'

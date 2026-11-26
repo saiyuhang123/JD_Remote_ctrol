@@ -20,7 +20,6 @@ import time
 import numpy as np
 import cv2
 from collections import deque
-from ultralytics import YOLO
 from ament_index_python.packages import get_package_share_directory
 from kybot_grasp.perception_logic import (
     DepthFreshness, PoseConsistencyGate, project_depth, sample_depth)
@@ -254,6 +253,8 @@ class YoloGraspPerceptionNode(Node):
             else DEFAULT_TARGET_CLASSES)
 
         # 加载 YOLO 模型（YOLO-World 世界模型，开放词汇；可换成你自己的 pt 模型）
+        from ultralytics import YOLO
+
         self.get_logger().info('正在加载 YOLO 模型...')
         self.yolo_model = YOLO(os.path.join(get_package_share_directory('kybot_grasp'),
                                             'models', 'yolov8x-worldv2.pt'))
@@ -261,7 +262,7 @@ class YoloGraspPerceptionNode(Node):
         # 保存模型默认类别（世界模型的默认 COCO 80 类），供“全部类别”时恢复
         self._default_world_classes = list(self.yolo_model.names.values())
         # 把目标类别作为世界模型提示词（开放词汇，只检测这些类别）
-        self._apply_world_classes()
+        self._world_classes_applied = self._apply_world_classes()
 
         # 启动时预热一次推理（CUDA 初始化），避免首次开启识别时卡顿 30~60s
         self.get_logger().info('预热推理中（CUDA 初始化）...')
@@ -418,14 +419,14 @@ class YoloGraspPerceptionNode(Node):
         """动态切换检测目标类别。发送逗号分隔的类别名，如 "apple,cup" 或 "apple"。
            发送空字符串或 "all" 表示检测所有类别。"""
         text = msg.data.strip()
-        if not text or text.lower() == 'all':
-            self.target_classes = set()
-            self.get_logger().info('[目标类别] 已切换为: 全部类别')
-        else:
-            self.target_classes = {c.strip() for c in text.split(',') if c.strip()}
-            self.get_logger().info(f'[目标类别] 已切换为: {self.target_classes}')
+        classes = (set() if text.lower() == 'all' else
+                   {name.strip() for name in text.split(',') if name.strip()})
+        if classes == self.target_classes and self._world_classes_applied:
+            return
+        self.target_classes = classes
+        self.get_logger().info(f'[目标类别] 已切换为: {classes or "全部类别"}')
         # 同步更新世界模型提示词，否则模型还在用旧的类别检测
-        self._apply_world_classes()
+        self._world_classes_applied = self._apply_world_classes()
 
     def _apply_world_classes(self):
         """把当前目标类别同步给 YOLO-World 的提示词。
@@ -447,9 +448,11 @@ class YoloGraspPerceptionNode(Node):
             # 提示词嵌入与 YOLO 模型保持同一设备
             world.txt_feats = world.txt_feats.to(next(world.parameters()).device)
             self.get_logger().info(f'[世界模型] {log_text}')
+            return True
         except Exception as e:
             self.get_logger().warn(
                 f'[世界模型] 设置提示词失败（缺少 CLIP 依赖，使用模型默认类别）: {e}')
+            return False
 
     # ---- 诊断辅助 ----
     def _mark(self, key):

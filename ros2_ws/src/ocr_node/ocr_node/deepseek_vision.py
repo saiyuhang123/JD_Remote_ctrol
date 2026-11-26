@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ROS2 service for online image understanding through a DeepSeek vision model.
 
-The API key is loaded from a local YAML/legacy text file outside the repo.
+The API key is loaded from a local YAML or text file outside the repo.
 It is never printed, logged, or included in ROS errors.
 """
 from __future__ import annotations
@@ -36,14 +36,11 @@ DEFAULT_PROMPT = (
     '明显异常：'
 )
 LEGACY_KEY_RE = re.compile(r'API\s*Key\s*[:：]\s*([A-Za-z0-9_\-]{20,})', re.I)
+PLAIN_KEY_RE = re.compile(r'[A-Za-z0-9_-]{20,}')
 
 
 def load_vision_config(path: str) -> dict[str, Any]:
-    """Load new YAML config or the legacy labelled-key file.
-
-    The legacy format is accepted for an in-place upgrade and to avoid breaking
-    an existing operator file. Secret values are never returned in errors.
-    """
+    """Read a YAML config, a labelled key, or a file containing only the key."""
     config_path = Path(path).expanduser()
     try:
         raw = config_path.read_text(encoding='utf-8')
@@ -66,10 +63,11 @@ def load_vision_config(path: str) -> dict[str, Any]:
             'system_prompt': str(data.get('system_prompt') or '').strip(),
         }
     match = LEGACY_KEY_RE.search(raw)
-    if not match:
+    api_key = match.group(1) if match else raw.strip()
+    if not PLAIN_KEY_RE.fullmatch(api_key):
         raise ValueError(f'视觉识别配置缺少 API Key：{config_path}')
     return {
-        'api_key': match.group(1),
+        'api_key': api_key,
         'base_url': 'https://api.deepseek.com',
         'model': 'deepseek-flash',
         'timeout_sec': 120.0,
@@ -81,7 +79,7 @@ def load_vision_config(path: str) -> dict[str, Any]:
 class DeepSeekVisionNode(Node):
     def __init__(self) -> None:
         super().__init__('deepseek_vision')
-        self.declare_parameter('config_path', '/home/jkbot/dshapi')
+        self.declare_parameter('config_path', str(Path.home() / 'dshapi'))
         self.declare_parameter('service_name', '/vision/recognize_image')
         self.declare_parameter('default_prompt', DEFAULT_PROMPT)
         self.declare_parameter('jpeg_quality', 90)
@@ -189,7 +187,8 @@ class DeepSeekVisionNode(Node):
             detail = ''
             try:
                 error_payload = json.loads(exc.read().decode('utf-8', 'replace'))
-                detail = str(error_payload.get('error', {}).get('message', ''))[:500]
+                detail = str(error_payload.get('error', {}).get('message', ''))
+                detail = detail.replace(self._config['api_key'], '[已隐藏]')[:500]
             except Exception:
                 pass
             raise RuntimeError(f'DeepSeek HTTP {exc.code}' + (f'：{detail}' if detail else '')) from exc

@@ -6,11 +6,92 @@
 #include <Eigen/Geometry>
 #include <kdl/chainfksolverpos_recursive.hpp>
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iomanip>
+#include <limits>
 #include <list>
+#include <locale>
 #include <chrono>
 #include <future>
+#include <sstream>
+#include <system_error>
+#include <unistd.h>
 #include <eli_common_interface/srv/set_io.hpp>
+
+namespace {
+  using SteadyClock = std::chrono::steady_clock;
+  using namespace std::chrono_literals;
+
+  constexpr auto joint_feedback_max_age = 500ms;
+  constexpr auto joint_standstill_duration = 400ms;
+  constexpr double joint_standstill_speed = 0.01;
+  constexpr double joint_standstill_delta = 0.002;
+  constexpr int polish_tool_output_pin = 7;
+  constexpr int polish_request_rejected = 207;
+
+  std::string defaultTaughtPoseDirectory() {
+    const char *project = std::getenv("ROBOT_PROJECT_ROOT");
+    const char *home = std::getenv("HOME");
+    const auto root = project && *project ? std::filesystem::path(project) :
+      (home && *home ? std::filesystem::path(home) / "Remote_ctrol" : std::filesystem::current_path());
+    return (root / "data" / "elite_polish").string();
+  }
+
+  std::vector<double> readTaughtJoints(const std::filesystem::path &path, int joint_count) {
+    if (!std::filesystem::exists(path)) {
+      return {};
+    }
+    std::ifstream input(path);
+    input.imbue(std::locale::classic());
+    std::vector<double> joints(joint_count);
+    for (auto &joint : joints) {
+      if (!(input >> joint) || !std::isfinite(joint)) {
+        throw std::runtime_error("位姿文件必须包含六个有效的关节角");
+      }
+    }
+    std::string extra;
+    if (input >> extra || input.bad()) {
+      throw std::runtime_error("位姿文件内容无效");
+    }
+    return joints;
+  }
+
+  void writeTaughtJoints(const std::filesystem::path &path, const std::vector<double> &joints) {
+    std::filesystem::create_directories(path.parent_path());
+    std::ostringstream stream;
+    stream.imbue(std::locale::classic());
+    stream << std::setprecision(std::numeric_limits<double>::max_digits10);
+    for (const auto joint : joints) {
+      stream << joint << '\n';
+    }
+    const auto data = stream.str();
+    auto temporary = path.string() + ".XXXXXX";
+    const int fd = ::mkstemp(temporary.data());
+    if (fd < 0) {
+      throw std::system_error(errno, std::generic_category(), "创建位姿文件失败");
+    }
+    const auto written = ::write(fd, data.data(), data.size());
+    int error = written < 0 ? errno : (static_cast<std::size_t>(written) == data.size() ? 0 : EIO);
+    if (!error && ::fsync(fd) != 0) {
+      error = errno;
+    }
+    if (::close(fd) != 0 && !error) {
+      error = errno;
+    }
+    if (!error && std::rename(temporary.c_str(), path.c_str()) != 0) {
+      error = errno;
+    }
+    if (error) {
+      ::unlink(temporary.c_str());
+      throw std::system_error(error, std::generic_category(), "写入位姿文件失败");
+    }
+  }
+}
 
 namespace elite_robot {
     namespace ur_force_app {
@@ -25,6 +106,8 @@ namespace elite_robot {
           sub_step_ = -1;
           joint_size_ = 6;
           speed_level_ = this->declare_parameter<int>("speed_level", 3);
+          taught_pose_directory_ = this->declare_parameter<std::string>(
+            "taught_pose_directory", defaultTaughtPoseDirectory());
           initDataQ();
 
           RCLCPP_INFO(this->get_logger(),"init force data");
@@ -128,6 +211,7 @@ namespace elite_robot {
           polishcurve_step_count_ = 500*speed_level_;
           polishcurve_step_index_ = 0;
           polishcurve_ycount_ = this->declare_parameter<int>("polishcurve_ycount", 1);
+          simulation_clearance_ = this->declare_parameter<double>("simulation_clearance_m", simulation_clearance_);
           polishcurve_yindex_ = 0;
           sidepolish_step_count_ = 100*speed_level_;
           sidepolish_step_index_ = 0;
@@ -296,8 +380,22 @@ namespace elite_robot {
                 "/ysrob_agv_job_result", 1, std::bind(&ysURForceAppControl::ys_subAGVJobResultCB, this, _1)); 
             //ur
             ys_jointstates_sub_ = this->create_subscription<sensor_msgs::msg::JointState>(       
-                "/joint_states", 1, std::bind(&ysURForceAppControl::ys_subJointStateCB, this, _1)); 
+                "/joint_states", rclcpp::SensorDataQoS().keep_last(1),
+                std::bind(&ysURForceAppControl::ys_subJointStateCB, this, _1));
             ys_traj_publisher_ = this->create_publisher<trajectory_msgs::msg::JointTrajectory>("/YsUR_driver/joint_trajectory", 1); 
+            simulation_client_ = rclcpp_action::create_client<FollowTrajectory>(
+              this, "/scaled_joint_trajectory_controller/follow_joint_trajectory");
+            using Trigger = std_srvs::srv::Trigger;
+            save_home_service_ = this->create_service<Trigger>(
+              "/elite_polish/save_home",
+              [this](Trigger::Request::SharedPtr, Trigger::Response::SharedPtr response) {
+                saveTaughtPose(TaughtPose::Home, *response);
+              });
+            save_observation_service_ = this->create_service<Trigger>(
+              "/elite_polish/save_observation",
+              [this](Trigger::Request::SharedPtr, Trigger::Response::SharedPtr response) {
+                saveTaughtPose(TaughtPose::Observation, *response);
+              });
             //ftsensor
             ys_wrench_sub_ = this->create_subscription<geometry_msgs::msg::WrenchStamped>(       
                 "/force_torque_sensor_broadcaster/wrench", 1, std::bind(&ysURForceAppControl::ys_subWrenchCB, this, _1)); 
@@ -309,6 +407,22 @@ namespace elite_robot {
             //   eli_common_interface/srv/SetIO "{fun: 2,pin: 7,state: true/false}"
             polish_tool_io_client_ = this->create_client<eli_common_interface::srv::SetIO>(
               "/io_and_status_controller/set_io");
+            polish_tool_feedback_sub_ = create_subscription<eli_common_interface::msg::IOState>(
+              "/io_and_status_controller/io_states", rclcpp::SensorDataQoS().keep_last(1),
+              [this](const eli_common_interface::msg::IOState &message) {
+                if (message.config_out.size() > polish_tool_output_pin) {
+                  polish_tool_output_ = message.config_out[polish_tool_output_pin];
+                  polish_tool_feedback_time_ = SteadyClock::now();
+                }
+              });
+            manual_tool_service_ = create_service<ToolSwitch>(
+              "/elite_polish/set_tool_enabled",
+              [this](std::shared_ptr<rmw_request_id_t> header, ToolSwitch::Request::SharedPtr request) {
+                requestManualToolSwitch(request->data, std::move(header));
+              });
+            arm_stop_sub_ = create_subscription<std_msgs::msg::Bool>(
+              "/elite_arm/emergency_stopped", rclcpp::QoS(1).transient_local(),
+              [this](const std_msgs::msg::Bool &message) { emergencyStop(message); });
             //timer
             motion_timer_ = this->create_wall_timer(
                 4ms, std::bind(&ysURForceAppControl::timer_callback, this));
@@ -355,7 +469,7 @@ namespace elite_robot {
         disableForceMode();
 
         // 402 起机械臂可能已经接近/接触工件，必须走 405→406 的安全退刀；
-        // 视觉和预备阶段尚未接触，可直接回 Home2。
+        // 视觉和预备阶段尚未接触，可直接回打磨 Home。
         if (app_cmd_ == AppCommand::DO_CURVE_POLISHING
             && sub_step_ >= 402 && sub_step_ <= 404) {
           publishCurrentPositionHold(contact_hold_time_);
@@ -397,6 +511,8 @@ namespace elite_robot {
           for (int i=0;i<joint_size_;i++){
             ys_cameraCapture_q_(i) = cap_rad[i];
           }
+          restoreTaughtPose(TaughtPose::Home);
+          restoreTaughtPose(TaughtPose::Observation);
           auto pb_rad = this->declare_parameter<std::vector<double>>(
               "polish_base_q_rad", {0.2583, -1.7438, -1.5621, 0.7505, 1.5043, 1.5330});
           ys_polishBase_q_.resize(joint_size_);
@@ -406,7 +522,146 @@ namespace elite_robot {
           return true;
       }
 
+      void ysURForceAppControl::restoreTaughtPose(TaughtPose pose) {
+        const auto file = std::filesystem::path(taught_pose_directory_) /
+          (pose == TaughtPose::Home ? "home_rad.txt" : "observation_rad.txt");
+        try {
+          const auto joints = readTaughtJoints(file, joint_size_);
+          if (!joints.empty()) {
+            applyTaughtPose(pose, joints);
+          }
+        } catch (const std::exception &error) {
+          RCLCPP_WARN(this->get_logger(), "读取 %s 失败，使用启动配置的位姿。%s",
+            file.c_str(), error.what());
+        }
+      }
+
+      void ysURForceAppControl::applyTaughtPose(TaughtPose pose, const std::vector<double> &radians) {
+        const bool home = pose == TaughtPose::Home;
+        auto &target = home ? ys_home_q_ : ys_cameraCapture_q_;
+        for (int i = 0; i < joint_size_; ++i) {
+          target(i) = radians[i];
+        }
+        auto values = radians;
+        if (home) {
+          for (auto &angle : values) {
+            angle *= 180.0 / M_PI;
+          }
+        }
+        this->set_parameter(rclcpp::Parameter(home ? "home_q_deg" : "camera_capture_q_rad", values));
+      }
+
+      bool ysURForceAppControl::freshJointStamp(std::int64_t stamp) const {
+        const auto age = std::chrono::nanoseconds(this->now().nanoseconds() - stamp);
+        return stamp > 0 && age >= -50ms && age <= joint_feedback_max_age;
+      }
+
+      void ysURForceAppControl::updateTaughtPoseFeedback(std::int64_t stamp) {
+        if (!freshJointStamp(stamp)) {
+          taught_feedback_stamp_ = 0;
+          return;
+        }
+        const auto received = SteadyClock::now();
+        const bool recent = taught_feedback_stamp_ > 0 &&
+          received - taught_feedback_received_ <= joint_feedback_max_age;
+        if (recent && stamp <= taught_feedback_stamp_) {
+          return;
+        }
+        const bool stationary = maxJointSpeed() <= joint_standstill_speed;
+        const bool continuous = recent && stamp > taught_feedback_stamp_ &&
+          std::chrono::nanoseconds(stamp - taught_feedback_stamp_) <= joint_feedback_max_age;
+        const bool still = continuous && taught_stable_frames_ > 0 &&
+          KDL::Equal(ys_cur_q_, taught_feedback_q_, joint_standstill_delta);
+        if (!stationary) {
+          taught_stable_frames_ = 0;
+        } else if (still) {
+          taught_stable_frames_ = std::min(taught_stable_frames_ + 1, 6);
+        } else {
+          taught_stable_frames_ = 1;
+          taught_stable_since_ = received;
+        }
+        taught_feedback_stamp_ = stamp;
+        taught_feedback_received_ = received;
+        taught_feedback_q_ = ys_cur_q_;
+      }
+
+      void ysURForceAppControl::saveTaughtPose(TaughtPose pose, std_srvs::srv::Trigger::Response &response) {
+        if (app_cmd_ != -1 && app_cmd_ != AppCommand::NOTHING) {
+          response.message = "打磨或回位任务正在执行，无法保存位姿";
+          return;
+        }
+        if (!freshJointStamp(taught_feedback_stamp_) ||
+            SteadyClock::now() - taught_feedback_received_ > joint_feedback_max_age) {
+          response.message = "六轴关节反馈缺失或已过期";
+          return;
+        }
+        if (taught_stable_frames_ < 6 ||
+            taught_feedback_received_ - taught_stable_since_ < joint_standstill_duration) {
+          response.message = "机械臂尚未停稳，停稳后再保存";
+          return;
+        }
+        const bool home = pose == TaughtPose::Home;
+        const auto file = std::filesystem::path(taught_pose_directory_) /
+          (home ? "home_rad.txt" : "observation_rad.txt");
+        const auto *first = taught_feedback_q_.data.data();
+        const std::vector<double> joints(first, first + joint_size_);
+        try {
+          writeTaughtJoints(file, joints);
+          applyTaughtPose(pose, joints);
+        } catch (const std::exception &error) {
+          response.message = std::string("保存位姿失败。") + error.what();
+          return;
+        }
+        std::ostringstream message;
+        message << (home ? "已保存打磨 Home。" : "已保存打磨观察位。");
+        message << std::fixed << std::setprecision(2);
+        for (int i = 0; i < joint_size_; ++i) {
+          message << (i == 0 ? "" : "，") << "J" << i + 1 << " " << joints[i] * 180.0 / M_PI << "°";
+        }
+        response.success = true;
+        response.message = message.str();
+      }
+
+      void ysURForceAppControl::emergencyStop(const std_msgs::msg::Bool &message) {
+        if (!message.data) return;
+        arm_stop_latched_ = true;
+        cancelSimulationGoal();
+        app_cmd_ = AppCommand::NOTHING;
+        sub_step_ = -1;
+        if (manual_tool_needs_off_) {
+          if (!manual_tool_switch_ || manual_tool_switch_->enabled) {
+            requestManualToolSwitch(false);
+          }
+        } else if (!polish_tool_close_pending_) {
+          ysPolishTool_Close();
+        }
+        if (!force_mode_disable_pending_) disableForceMode();
+        RCLCPP_WARN(get_logger(), "Arm software stop latched, polishing stopped");
+      }
+
       void ysURForceAppControl::subCommandStateCB(const std_msgs::msg::Int32 msg) {
+        const bool active = app_cmd_ != -1 && app_cmd_ != AppCommand::NOTHING;
+        if (msg.data == 51 || msg.data == 52) {
+          if (msg.data == 51 && active) {
+            ysPolishTool_Close();
+          } else {
+            requestManualToolSwitch(msg.data == 52);
+          }
+          return;
+        }
+        if (arm_stop_latched_ || simulation_fault_latched_) {
+          return;
+        }
+        if (app_cmd_ == AppCommand::SIMULATE_POLISHING) {
+          if (msg.data == 0 || msg.data == 5) cancelSimulation();
+          return;
+        }
+        if ((manual_tool_needs_off_ || manual_tool_switch_) &&
+            ((msg.data >= AppCommand::GO_HOME && msg.data <= AppCommand::DO_CURVE_POLISHING) ||
+             msg.data == AppCommand::SIMULATE_POLISHING)) {
+          publishPolishResult(polish_request_rejected, "请先确认打磨头已关闭，再执行打磨或回位");
+          return;
+        }
         int32_t cmd;
         cmd = msg.data;
         switch (cmd)
@@ -414,7 +669,7 @@ namespace elite_robot {
         case 0:
           if (app_cmd_ == AppCommand::DO_CAMERA_VISION_JOB
               || app_cmd_ == AppCommand::DO_CURVE_POLISHING) {
-            cancelPolishing("收到命令0，取消当前打磨并回 Home2");
+            cancelPolishing("收到命令0，取消当前打磨并回打磨 Home");
           } else {
             resetPolishOutcome();
             app_cmd_ = AppCommand::GO_HOME;
@@ -454,11 +709,8 @@ namespace elite_robot {
             RCLCPP_WARN(this->get_logger(), "cancel ignored: no polishing job active");
           }
           break;
-        case 51:
-          ysPolishTool_Close();
-          break;
-        case 52:
-          ysPolishTool_Open();
+        case 6:
+          startSimulation();
           break;
         default:
           app_cmd_ = AppCommand::NOTHING;
@@ -470,6 +722,12 @@ namespace elite_robot {
 
       void ysURForceAppControl::timer_callback()                                                       
       {
+        checkManualToolSwitch();
+        if (arm_stop_latched_) return;
+        if (app_cmd_ == AppCommand::SIMULATE_POLISHING) {
+          simulatePolishing();
+          return;
+        }
         if (ys_eye_fk_solver_ 
           &&ys_ftsensor_fk_solver_ 
           &&ys_tcp_fk_solver_ 
@@ -514,30 +772,25 @@ namespace elite_robot {
       void ysURForceAppControl::ys_subJointStateCB(const sensor_msgs::msg::JointState state) {
           // RCLCPP_INFO(this->get_logger(),"sub ys ur state, %f, %f, %f, %f, %f, %f", 
             // state.position[0]*180/M_PI,state.position[1]*180/M_PI,state.position[2]*180/M_PI,state.position[3]*180/M_PI,state.position[4]*180/M_PI, state.position[5]*180/M_PI);
-          //get joint array
-          KDL::JntArray jntArr;
-          KDL::JntArray jntSpeed;
-          jntArr.resize(joint_size_);
-          jntSpeed.resize(joint_size_);
-          int n = state.name.size();
-          for (int i = 0; i < joint_size_; ++i)//joint_names_
-          {
-              int x = 0;
-              for (; x < n; ++x)//state
-              {
-                  if (state.name[x] == (ys_prefix_ + joint_names_[i])) {
-                      jntArr(i) = state.position[x];
-                      jntSpeed(i) = state.velocity[x];
-                      break;
-                  }
-              }
-
-              if (x == n) {
+          KDL::JntArray jntArr(joint_size_);
+          KDL::JntArray jntSpeed(joint_size_);
+          for (int i = 0; i < joint_size_; ++i) {
+              const auto name = std::find(state.name.begin(), state.name.end(),
+                ys_prefix_ + joint_names_[i]);
+              const auto index = static_cast<std::size_t>(name - state.name.begin());
+              if (name == state.name.end() || index >= state.position.size() ||
+                  index >= state.velocity.size() || !std::isfinite(state.position[index]) ||
+                  !std::isfinite(state.velocity[index])) {
+                  taught_feedback_stamp_ = 0;
                   return;
               }
+              jntArr(i) = state.position[index];
+              jntSpeed(i) = state.velocity[index];
           }
           ys_cur_q_ = jntArr;
           ys_cur_vel = jntSpeed;
+          const auto &stamp = state.header.stamp;
+          updateTaughtPoseFeedback(std::int64_t{stamp.sec} * 1000000000LL + stamp.nanosec);
           //fk
           if (ys_tcp_fk_solver_) {
             ys_tcp_fk_solver_->JntToCart(ys_cur_q_, ys_curP_tcp_);
@@ -548,6 +801,10 @@ namespace elite_robot {
       }
 
       void ysURForceAppControl::ys_subVisionResultCB(const geometry_msgs::msg::PoseStamped result) {
+        if (app_cmd_ == AppCommand::SIMULATE_POLISHING) {
+          receiveSimulationVision(result);
+          return;
+        }
         std::string id=result.header.frame_id;
         if (id=="failed")
         {
@@ -1946,8 +2203,8 @@ namespace elite_robot {
             : (polish_failed_ ? 204 : 104);
           const std::string detail = !polish_result_detail_.empty()
             ? polish_result_detail_
-            : (result_code == 104 ? "打磨成功并已回 Home2"
-                                  : "打磨安全收尾并已回 Home2");
+            : (result_code == 104 ? "打磨成功并已回打磨 Home"
+                                  : "打磨安全收尾并已回打磨 Home");
           publishPolishResult(result_code, detail);
           app_cmd_ = AppCommand::NOTHING;
           // app_cmd_ = AppCommand::DO_AGV_GO_HOME;  // Elite: no AGV
@@ -2425,13 +2682,95 @@ namespace elite_robot {
             publishPolishResult(
               result_code,
               polish_result_detail_.empty()
-                ? "打磨安全中止并已回 Home2" : polish_result_detail_);
+                ? "打磨安全中止并已回打磨 Home" : polish_result_detail_);
           }
           app_cmd_ = AppCommand::NOTHING;
         }
       }
 
+      void ysURForceAppControl::requestManualToolSwitch(
+        bool enabled, std::shared_ptr<rmw_request_id_t> request) {
+        if (enabled && (arm_stop_latched_ || simulation_fault_latched_)) {
+          replyManualToolSwitch(request, false, "机械臂处于急停或故障状态，无法启动打磨头");
+          return;
+        }
+        if (app_cmd_ != -1 && app_cmd_ != AppCommand::NOTHING) {
+          replyManualToolSwitch(request, false, "打磨或回位任务正在执行，请使用安全取消打磨");
+          return;
+        }
+        if (manual_tool_switch_) {
+          if (enabled || !manual_tool_switch_->enabled) {
+            replyManualToolSwitch(request, false, "打磨头指令正在等待控制器确认");
+            return;
+          }
+          finishManualToolSwitch(false, "启动打磨头请求已取消，正在关闭打磨头");
+        }
+        const auto now = SteadyClock::now();
+        if (enabled && (polish_tool_feedback_time_ == SteadyClock::time_point{} ||
+                        now - polish_tool_feedback_time_ > std::chrono::duration<double>(polish_tool_io_timeout_))) {
+          replyManualToolSwitch(request, false, "打磨头 IO 回读未就绪，无法启动");
+          return;
+        }
+        if (enabled && !polish_tool_io_client_->service_is_ready()) {
+          replyManualToolSwitch(request, false, "打磨头 IO 控制服务未就绪");
+          return;
+        }
+        manual_tool_switch_.emplace(ManualToolSwitch{std::move(request), enabled, now});
+        if (enabled) {
+          manual_tool_needs_off_ = true;
+          ysPolishTool_Open();
+        } else {
+          ysPolishTool_Close();
+        }
+      }
+
+      void ysURForceAppControl::checkManualToolSwitch() {
+        if (!manual_tool_switch_) return;
+        const bool enabled = manual_tool_switch_->enabled;
+        const bool done = enabled ? polish_tool_open_done_ : polish_tool_close_done_;
+        const bool ok = enabled ? polish_tool_open_ok_ : polish_tool_close_ok_;
+        if (done && ok && polish_tool_feedback_time_ > polish_tool_io_ack_time_ &&
+            polish_tool_output_ == enabled) {
+          if (!enabled) manual_tool_needs_off_ = false;
+          finishManualToolSwitch(true, enabled ? "已确认打磨头输出开启" : "已确认打磨头输出关闭");
+          return;
+        }
+        const bool expired = SteadyClock::now() - manual_tool_switch_->started >=
+          std::chrono::duration<double>(polish_tool_io_timeout_);
+        if ((done && !ok) || expired) {
+          finishManualToolSwitch(false, enabled
+            ? "打磨头开启未确认，正在尝试关闭"
+            : "打磨头关闭未确认，请检查控制器连接后重试");
+          if (enabled) requestManualToolSwitch(false);
+        }
+      }
+
+      void ysURForceAppControl::finishManualToolSwitch(bool success, const std::string &detail) {
+        const auto request = manual_tool_switch_->request;
+        if (manual_tool_switch_->enabled) {
+          polish_tool_open_pending_ = false;
+        } else {
+          polish_tool_close_pending_ = false;
+        }
+        manual_tool_switch_.reset();
+        replyManualToolSwitch(request, success, detail);
+      }
+
+      void ysURForceAppControl::replyManualToolSwitch(
+        const std::shared_ptr<rmw_request_id_t> &request, bool success, const std::string &detail) {
+        if (success) RCLCPP_INFO(get_logger(), "%s", detail.c_str());
+        else RCLCPP_WARN(get_logger(), "%s", detail.c_str());
+        if (request) {
+          ToolSwitch::Response response;
+          response.success = success;
+          response.message = detail;
+          manual_tool_service_->send_response(*request, response);
+        }
+      }
+
       void ysURForceAppControl::ysPolishTool_Open() {
+        const auto sequence = ++polish_tool_io_sequence_;
+        polish_tool_close_pending_ = false;
         polish_tool_open_pending_ = false;
         polish_tool_open_done_ = false;
         polish_tool_open_ok_ = false;
@@ -2442,21 +2781,21 @@ namespace elite_robot {
         }
         auto req = std::make_shared<eli_common_interface::srv::SetIO::Request>();
         req->fun = eli_common_interface::srv::SetIO::Request::FUN_SET_CONFIGURE_OUT;  // fun=2
-        req->pin = 7;
+        req->pin = polish_tool_output_pin;
         req->state = eli_common_interface::srv::SetIO::Request::STATE_ON;
         polish_tool_open_pending_ = true;
         polish_tool_open_request_start_ = std::chrono::steady_clock::now();
         polish_tool_io_client_->async_send_request(
           req,
-          [this](rclcpp::Client<eli_common_interface::srv::SetIO>::SharedFuture future) {
-            if (!polish_tool_open_pending_) {
+          [this, sequence](rclcpp::Client<eli_common_interface::srv::SetIO>::SharedFuture future) {
+            if (!polish_tool_open_pending_ || sequence != polish_tool_io_sequence_) {
               RCLCPP_WARN(this->get_logger(), "Ignoring stale polish tool open response");
               return;
             }
             try {
               polish_tool_open_ok_ = future.get()->success;
               if (polish_tool_open_ok_) {
-                polish_tool_spinup_start_ = std::chrono::steady_clock::now();
+                polish_tool_io_ack_time_ = polish_tool_spinup_start_ = SteadyClock::now();
                 RCLCPP_INFO(this->get_logger(), "Polish tool open confirmed: fun=2 pin=7 state=true");
               } else {
                 RCLCPP_ERROR(this->get_logger(), "Polish tool open rejected by SetIO service");
@@ -2472,6 +2811,7 @@ namespace elite_robot {
 
       void ysURForceAppControl::ysPolishTool_Close() {
         // 关闭命令使尚未返回的开启响应失效，避免退出后污染状态。
+        const auto sequence = ++polish_tool_io_sequence_;
         polish_tool_open_pending_ = false;
         polish_tool_open_done_ = false;
         polish_tool_open_ok_ = false;
@@ -2486,19 +2826,20 @@ namespace elite_robot {
         }
         auto req = std::make_shared<eli_common_interface::srv::SetIO::Request>();
         req->fun = eli_common_interface::srv::SetIO::Request::FUN_SET_CONFIGURE_OUT;  // fun=2
-        req->pin = 7;
+        req->pin = polish_tool_output_pin;
         req->state = eli_common_interface::srv::SetIO::Request::STATE_OFF;
         polish_tool_close_pending_ = true;
         polish_tool_io_client_->async_send_request(
           req,
-          [this](rclcpp::Client<eli_common_interface::srv::SetIO>::SharedFuture future) {
-            if (!polish_tool_close_pending_) {
+          [this, sequence](rclcpp::Client<eli_common_interface::srv::SetIO>::SharedFuture future) {
+            if (!polish_tool_close_pending_ || sequence != polish_tool_io_sequence_) {
               RCLCPP_WARN(this->get_logger(), "Ignoring stale polish tool close response");
               return;
             }
             try {
               polish_tool_close_ok_ = future.get()->success;
               if (polish_tool_close_ok_) {
+                polish_tool_io_ack_time_ = SteadyClock::now();
                 RCLCPP_INFO(this->get_logger(), "Polish tool close confirmed: fun=2 pin=7 state=false");
               } else {
                 RCLCPP_ERROR(this->get_logger(), "Polish tool close rejected by SetIO service");

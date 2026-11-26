@@ -84,7 +84,7 @@ def sensor_nodes(lidar_config):
     ]
 
 
-def base_nodes(args):
+def base_nodes(args, use_ekf=True):
     nodes = []
     if enabled(args, 'start_sensors'):
         nodes += sensor_nodes(args['lidar_config'])
@@ -110,10 +110,11 @@ def base_nodes(args):
                           'base_link', 'laser_fe'),
         static_tf(transform([0.2, 0.0, 0.5], [0.0, 0.0, 0.0]),
                           'base_link', 'velodyne'),
-        Node(package='robot_localization', executable='ekf_node', name='ekf_filter_node',
-             parameters=[str(share('kybot_nav2')/'config/kybot/ekf.yaml'),
-                         {'use_sim_time': False}], output='screen'),
     ]
+    if use_ekf:
+        nodes.append(Node(package='robot_localization', executable='ekf_node', name='ekf_filter_node',
+                          parameters=[str(share('kybot_nav2')/'config/kybot/ekf.yaml'),
+                                      {'use_sim_time': False}], output='screen'))
     return nodes
 
 
@@ -138,7 +139,7 @@ def fastlio_nodes(args, mapping):
         'lio_odom_frame': 'lio_odom',
         'lio_body_frame': 'imu_link',
         'broadcast_lio_frame': True,
-        'odom_source': 'wheel_imu',
+        'odom_source': 'lio' if mapping else args.get('odom_source', 'lio'),
         'base_from_body_translation': [0.0, 0.0, 0.0],
         'base_from_body_quaternion': [0.0, 0.0, 0.0, 1.0],
         'initial_base_z': 0.0,
@@ -185,7 +186,7 @@ def fastlio_nodes(args, mapping):
     return nodes
 
 
-def nav2_nodes(map_yaml, amcl=False, params_file=None):
+def nav2_nodes(map_yaml, amcl=False, params_file=None, odom_topic='/odometry/filtered'):
     nav_share = share('kybot_nav2')
     params = existing_file(params_file, 'Nav2 参数') if params_file else str(nav_share/'config/kybot/nav2.yaml')
     nodes = [Node(package='nav2_map_server', executable='map_server', name='map_server',
@@ -215,7 +216,8 @@ def nav2_nodes(map_yaml, amcl=False, params_file=None):
         elif executable == 'velocity_smoother':
             remappings = [('cmd_vel', '/cmd_vel_nav'), ('cmd_vel_smoothed', '/cmd_vel_auto')]
         nodes.append(Node(package=package, executable=executable, name=executable,
-                          parameters=[params], remappings=remappings, output='screen'))
+                          parameters=[params, {'odom_topic': odom_topic}],
+                          remappings=remappings, output='screen'))
         names.append(executable)
     nodes.append(Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
                       name='lifecycle_manager_navigation',
@@ -224,15 +226,20 @@ def nav2_nodes(map_yaml, amcl=False, params_file=None):
     return nodes
 
 
-def patrol_nodes(args):
+def patrol_nodes(args, odom_topic='/odometry/filtered'):
     if not enabled(args, 'enable_patrol'):
         return []
     launch = share('robot_patrol')/'launch/patrol.launch.py'
-    return [IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(str(launch)),
-        launch_arguments={'enable_recorded_routes': 'false', 'enable_guard': 'true',
-                          'start_deepseek_vision': 'false',
-                          'odom_topic': '/odometry/filtered'}.items())]
+    return [
+        # 多视角拍照需要云台停转占用服务。云台自转默认关闭。
+        Node(package='kybot_nav2', executable='ptz_patrol', name='ptz_patrol',
+             parameters=[{'enabled': False}], output='screen'),
+        IncludeLaunchDescription(
+            PythonLaunchDescriptionSource(str(launch)),
+            launch_arguments={'enable_recorded_routes': 'false', 'enable_guard': 'true',
+                              'start_deepseek_vision': 'false',
+                              'odom_topic': odom_topic}.items()),
+    ]
 
 
 def polish_nodes(args):
@@ -297,12 +304,14 @@ def rviz_node(args, mapping, backend):
 def configure_fastlio(context, mapping):
     args = context.launch_configurations
     reject_recorded_routes(args)
-    if not mapping and args.get('odom_source', 'wheel_imu') != 'wheel_imu':
-        raise ValueError('KYBOT 定位导航固定使用 wheel_imu（YHS 轮速 + IMU 的 EKF）')
-    nodes = base_nodes(args) + fastlio_nodes(args, mapping)
+    odom_source = args.get('odom_source', 'lio')
+    if not mapping and odom_source != 'lio':
+        raise ValueError('KYBOT FAST-LIO 定位导航固定使用 lio（FAST-LIO 自身 odom → base_link）')
+    nodes = base_nodes(args, use_ekf=mapping) + fastlio_nodes(args, mapping)
     if not mapping:
-        nodes += nav2_nodes(args['map'], params_file=args.get('nav2_params'))
-    nodes += patrol_nodes(args)
+        nodes += nav2_nodes(args['map'], params_file=args.get('nav2_params'), odom_topic='/Odometry')
+    # 巡检到点和 guard 停稳检查需要 YHS 实测车速，位姿仍由 FAST-LIO 的 TF 提供。
+    nodes += patrol_nodes(args, odom_topic='/odom')
     nodes += polish_nodes(args)
     nodes += rviz_node(args, mapping, 'fastlio')
     return nodes
