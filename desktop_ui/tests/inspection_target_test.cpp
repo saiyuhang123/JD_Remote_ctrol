@@ -129,9 +129,13 @@ private slots:
     QTRY_VERIFY(start->isEnabled());
     permitted=false; QTRY_VERIFY(!start->isEnabled());
     permitted=true; QTRY_VERIFY(start->isEnabled());
-    auto *inspect=page.findChild<QCheckBox *>("inspectionTargetEnabled"); inspect->setChecked(false);
+    auto *action=page.findChild<QComboBox *>("inspectionTargetAction");
+    const int place=action->findData("place");
+    QVERIFY(place>=0);
+    action->setCurrentIndex(place);
     start->click(); QTRY_COMPARE(fake.pointGoals.load(),1);
     QVERIFY(!fake.received.inspection_enabled); QVERIFY(fake.received.point_id.empty());
+    QCOMPARE(QString::fromStdString(fake.received.action),QString("place"));
     QVERIFY(std::abs(fake.received.x+5.)<.05);
     QTRY_VERIFY(!start->isEnabled());
     QVERIFY(page.findChild<QPushButton *>("inspectionTargetHome")->isEnabled());

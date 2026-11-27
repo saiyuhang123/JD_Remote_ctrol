@@ -2,7 +2,7 @@ from types import SimpleNamespace as NS
 
 import pytest
 
-from robot_patrol.engine import PatrolEngine
+from robot_patrol.engine import PatrolEngine, STATE_PAUSED
 from robot_patrol.models import PatrolError, point_action, validate_point_action
 from robot_patrol.point_action_client import PointActionClient
 from robot_patrol.point_task import point_route
@@ -14,12 +14,13 @@ def test_legacy_and_explicit_actions_are_compatible():
     assert point_action(NS(action='', inspection_enabled=False)) == 'none'
     assert validate_point_action('photo', False) == ('photo', True)
     assert validate_point_action('grasp', True) == ('grasp', False)
+    assert validate_point_action('place', True) == ('place', False)
     assert validate_point_action('polish', True) == ('polish', False)
     with pytest.raises(PatrolError):
         validate_point_action('unknown', False)
 
 
-@pytest.mark.parametrize('action', ['photo', 'grasp', 'polish'])
+@pytest.mark.parametrize('action', ['photo', 'grasp', 'place', 'polish'])
 def test_point_actions_run_only_after_arrival(tmp_path, action):
     store, mapping = make_store(tmp_path)
     route = snapshot(['A'])
@@ -62,14 +63,41 @@ def test_failed_arm_action_stops_route(tmp_path):
     store.close()
 
 
-def test_saved_point_action_is_used_for_one_off_task(tmp_path):
+def test_resuming_patrol_does_not_repeat_completed_placement(tmp_path):
     store, mapping = make_store(tmp_path)
-    point = store.upsert_point('', mapping.map_id, '打磨点', .1, .1, 0., 'manual', 1,
-                               inspection_enabled=True, ptz_preset=1, action='polish')
-    assert point.action == 'polish' and not point.inspection_enabled
+    route = snapshot(['A', 'B'])
+    route.steps[0].action = 'place'
+    store.create_run('run-pause', 'route', mapping.map_id, 1, mapping.revision,
+                     route.as_dict(), 1, 1, 1)
+    calls = []
+
+    def arm(action, _step, flags):
+        calls.append(action)
+        flags.request_pause()
+        return NS(success=True, message='已放置', error_code='')
+
+    def status(update):
+        if update['state'] == STATE_PAUSED:
+            engine.request_resume()
+
+    driver = FakeDriver()
+    engine = PatrolEngine(store, route, 'run-pause', 1, 'owner', driver,
+                          status, min_dispatch_interval=0, point_action_cb=arm)
+    assert engine.run().success
+    assert calls == ['place']
+    assert driver.calls[-1] == 'B'
+    store.close()
+
+
+@pytest.mark.parametrize('action', ['place', 'polish'])
+def test_saved_point_action_is_used_for_one_off_task(tmp_path, action):
+    store, mapping = make_store(tmp_path)
+    point = store.upsert_point('', mapping.map_id, '机械臂点', .1, .1, 0., 'manual', 1,
+                               inspection_enabled=True, ptz_preset=1, action=action)
+    assert point.action == action and not point.inspection_enabled
     request = NS(point_id=point.point_id, point_revision=point.revision)
     route = point_route(store, request, mapping)
-    assert route.steps[0].action == 'polish'
+    assert route.steps[0].action == action
     store.close()
 
 
@@ -116,6 +144,11 @@ def test_action_client_uses_existing_services_and_stows_before_departure():
     client.depart()
     assert node.clients['/yolo_grasp/grasp_hold'].calls == 1
     assert node.clients['/yolo_grasp/stow'].calls == 1
+    result = client.run('place', NS())
+    assert result.success
+    client.depart()
+    assert node.clients['/yolo_grasp/place'].calls == 1
+    assert node.clients['/yolo_grasp/stow'].calls == 2
     result = client.run('polish', NS())
     assert result.success
     client.depart()

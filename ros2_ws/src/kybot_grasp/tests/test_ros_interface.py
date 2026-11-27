@@ -33,14 +33,14 @@ def test_existing_topics_and_services_remain_registered():
         '/yolo_grasp/grasp', '/yolo_grasp/grasp_hold', '/yolo_grasp/open',
         '/yolo_grasp/close', '/yolo_grasp/home', '/yolo_grasp/home2',
         '/yolo_grasp/stow', '/yolo_grasp/ready', '/yolo_grasp/place', '/yolo_grasp/status',
-        '/yolo_grasp/at_home',
+        '/yolo_grasp/at_home', '/yolo_grasp/cancel_place',
         '/yolo_grasp/two_finger/save_home', '/yolo_grasp/two_finger/save_home2',
     }
     assert set(robot.subscriptions) == {
         '/target_object_pose', '/qwen/perception_done',
         '/force_torque_sensor_broadcaster/wrench',
         '/joint_states', '/tcp_pose_broadcaster/pose',
-        '/elite_arm/emergency_stopped',
+        '/elite_arm/emergency_stopped', '/yolo/placement_target',
     }
 
 
@@ -99,6 +99,26 @@ def test_grasp_service_cannot_confirm_success_after_emergency_stop():
     result = robot.services['/yolo_grasp/grasp_hold'](None, SimpleNamespace())
     assert result.success is False
     assert '软件急停保持中' in result.message
+
+
+def test_cancel_place_blocks_motion_and_release_before_acknowledging():
+    robot = FakeRobot()
+    controller = SimpleNamespace(robot=robot, gripper=SimpleNamespace(name='two_finger'))
+    interface = GraspRosInterface(controller)
+    scripts = []
+    interface.script_pub = SimpleNamespace(publish=lambda msg: scripts.append(msg.data))
+    cancel = robot.services['/yolo_grasp/cancel_place']
+    assert not cancel(None, SimpleNamespace()).success
+    with pytest.raises(ArmStopped, match='放置已取消'):
+        with interface.placement():
+            assert cancel(None, SimpleNamespace()).success
+            with pytest.raises(ArmStopped):
+                interface.publish_script('move')
+            interface.begin_placement_release()
+    assert scripts == ['def prog():\n    stopj(0.5)\nend']
+    with interface.placement():
+        interface.begin_placement_release()
+        assert not cancel(None, SimpleNamespace()).success
 
 
 @pytest.mark.parametrize('delay, accepted, success, timed_out', [

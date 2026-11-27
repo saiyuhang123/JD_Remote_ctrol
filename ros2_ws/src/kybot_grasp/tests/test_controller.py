@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import numpy as np
@@ -63,9 +64,42 @@ def test_controller_accepts_business_inputs_without_ros_callbacks():
         controller.workflow.observation_poses[0])
 
 
-def test_two_finger_grasp_hold_returns_home2_with_a_taught_place():
+@pytest.mark.parametrize('tool,force_delta,expect_contact', [
+    ('soft_touch', (8.0, 0.0, 0.0), False),
+    ('soft_touch', (0.0, 0.0, 8.0), False),
+    ('soft_touch', (8.0, 0.0, -4.9), False),
+    ('soft_touch', (0.0, 0.0, -5.0), True),
+    ('linkerhand', (8.0, 0.0, 0.0), True),
+])
+def test_slow_descent_contact_for_each_end_effector(monkeypatch, tool, force_delta, expect_contact):
+    controller = make_controller(tool)
+    baseline = np.array([2.0, -3.0, 1.0])
+    controller._force_baseline = lambda: baseline
+    controller.update_force(baseline + force_delta)
+    controller.robot = SimpleNamespace(get_tcp_pose=lambda: ([0.5, 0.0, 0.4], None))
+    controller.move_keep_orientation = lambda *_args, **_kwargs: True
+    stops = []
+    controller.send_stopj = lambda: stops.append('stopj')
+    controller.send_stopl = lambda: stops.append('stopl')
+    monkeypatch.setattr(grasp_controller, 'MotionCheck',
+                        lambda *_args, **_kwargs: SimpleNamespace(poll=lambda: 'done'))
+    monkeypatch.setattr(grasp_controller, 'time',
+                        SimpleNamespace(time=lambda: 0.0, sleep=lambda _seconds: None))
+
+    # 法兰 Z 朝下，负的法兰 Z 分量才代表世界系向上的力。
+    result = controller.force_guided_descend(
+        -grasp_controller.V_UP_IN_BASE, grasp_controller.FORCE_DIVE_STEP,
+        contact_dir_flange=np.array([0.0, 0.0, -1.0]),
+        joint_space=controller.workflow.joint_space_motion,
+        upward_contact_threshold=controller.workflow.upward_contact_threshold)
+
+    assert result is expect_contact
+    expected_stop = 'stopj' if tool == 'soft_touch' else 'stopl'
+    assert stops == ([expected_stop] if expect_contact else [])
+
+
+def test_two_finger_grasp_hold_returns_home2():
     controller = make_controller()
-    controller.place_joints = (0.5,) * 6
     moves = []
 
     def detect_target(_timeout):
@@ -83,6 +117,58 @@ def test_two_finger_grasp_hold_returns_home2_with_a_taught_place():
     assert controller.grasp(release_after=False) == (True, '抓取完成')
     assert controller.run_state.phase == GraspPhase.HOLDING
     assert moves == [controller.workflow.home2_joints] * 2
+
+
+@pytest.mark.parametrize('tool,length', [
+    ('linkerhand', 0.13), ('soft_touch', 0.19), ('two_finger', 0.15),
+])
+@pytest.mark.parametrize('failure', [None, 'home2', 'no_bottle', 'unreachable', 'motion', 'open'])
+def test_place_releases_only_at_confirmed_bottle_offset(tool, length, failure):
+    controller = make_controller(tool)
+    events = []
+    home2 = controller.workflow.home2_joints
+    tcp = np.eye(4)
+    tcp[2, 3] = length
+    home2_pos, rotation = grasp_controller.cs66_forward_kinematics(home2)
+    target = home2_pos + rotation @ tcp[:3, 3] + [0.02, 0.0, 0.0]
+
+    def locate():
+        events.append('detect')
+        if failure == 'no_bottle':
+            return None, '未检测到 bottle'
+        return (np.array([2.0, 0.0, 0.0]) if failure == 'unreachable' else target), ''
+
+    def send(joints):
+        events.append('home2' if tuple(joints) == home2 else 'move')
+        if events[-1] == 'move':
+            position, rotation = grasp_controller.cs66_forward_kinematics(joints)
+            np.testing.assert_allclose(position + rotation @ tcp[:3, 3], target, atol=0.003)
+
+    def wait(target_joints, **_kwargs):
+        is_home2 = tuple(target_joints) == home2
+        events.append('home2_feedback' if is_home2 else 'position_feedback')
+        return failure != ('home2' if is_home2 else 'motion')
+
+    controller.ros = SimpleNamespace(
+        placement=nullcontext, find_placement_target=locate,
+        begin_placement_release=lambda: events.append('release_gate'))
+    controller.gripper.tcp_transform = tcp
+    controller.gripper.last_error = '无张开反馈'
+    controller.gripper.open = lambda: events.append('open') or failure != 'open'
+    controller.spin = lambda *_args: None
+    controller.send_movej = send
+    controller.wait_motion_done = wait
+
+    success, _ = controller.place()
+    assert success is (failure is None)
+    expected = ['home2', 'home2_feedback']
+    if failure != 'home2':
+        expected += ['detect']
+    if failure in (None, 'motion', 'open'):
+        expected += ['move', 'position_feedback']
+    if failure in (None, 'open'):
+        expected += ['release_gate', 'open']
+    assert events == expected
 
 
 def test_failed_grasp_records_failure():

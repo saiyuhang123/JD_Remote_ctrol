@@ -3,6 +3,7 @@
 
 import rclpy
 from rclpy.node import Node
+from rcl_interfaces.msg import SetParametersResult
 from sensor_msgs.msg import Image, CameraInfo
 from geometry_msgs.msg import PoseStamped, TransformStamped
 from std_msgs.msg import String
@@ -38,6 +39,8 @@ HAND_EYE_JSON = os.path.join(get_package_share_directory('kybot_grasp'),
 DEFAULT_TARGET_CLASSES = {'apple'}
 # 置信度阈值：低于此值的检测框直接忽略
 CONF_THRESHOLD = 0.25
+DEFAULT_PLACEMENT_CLASS = 'bottle'
+PLACEMENT_LEFT_M = 0.10
 
 # KYBOT 底座正装；与 kybot_grasp/yolo_grasp.py 保持一致。
 V_UP_IN_BASE = np.array([0.0, 0.0, 1.0])
@@ -251,6 +254,10 @@ class YoloGraspPerceptionNode(Node):
         self.target_classes = set(
             initial_classes if initial_classes is not None
             else DEFAULT_TARGET_CLASSES)
+        self._placement_after_ns = None
+        self._active_placement_class = None
+        self.add_on_set_parameters_callback(self._validate_placement_class)
+        self.declare_parameter('placement_class', DEFAULT_PLACEMENT_CLASS)
 
         # 加载 YOLO 模型（YOLO-World 世界模型，开放词汇；可换成你自己的 pt 模型）
         from ultralytics import YOLO
@@ -315,10 +322,13 @@ class YoloGraspPerceptionNode(Node):
         self.enabled = False
         self.create_service(
             SetBool, '/yolo_perception/set_enabled', self._set_enabled_cb)
+        self.create_service(
+            SetBool, '/yolo_perception/set_placement_enabled', self._set_placement_enabled_cb)
 
         # ---------------- 4. 话题发布与 TF 广播 ----------------
         # 发布算出的目标 3D 位姿 (基座坐标系下)
         self.pose_pub = self.create_publisher(PoseStamped, '/target_object_pose', 10)
+        self.placement_pub = self.create_publisher(PoseStamped, '/yolo/placement_target', 10)
         # 发布可视化画框后的图像 (方便 debug 查看)
         self.annotated_img_pub = self.create_publisher(Image, '/yolo/annotated_image', 10)
         # TF 广播器 (用来在 RViz2 里画出目标坐标轴)
@@ -330,7 +340,7 @@ class YoloGraspPerceptionNode(Node):
     def _color_cb(self, msg):
         self._mark('color')
         self.latest_color = msg
-        if not self.enabled:
+        if not self._detection_enabled():
             return
 
         if self.mode == 'two_finger':
@@ -349,7 +359,7 @@ class YoloGraspPerceptionNode(Node):
         self._mark('depth')
         self.latest_depth = msg
         # 二指模式：彩色先到时，等到同时间戳或更新的深度帧再触发推理。
-        if self.enabled and self.mode == 'two_finger':
+        if self._detection_enabled() and self.mode == 'two_finger':
             self._try_process_pending_color()
 
     def _info_cb(self, msg):
@@ -368,7 +378,7 @@ class YoloGraspPerceptionNode(Node):
     def _try_process_pending_color(self):
         """二指模式严格配对：深度时间戳不得早于待处理彩色帧。"""
         color_msg = self._pending_color
-        if (not self.enabled or color_msg is None
+        if (not self._detection_enabled() or color_msg is None
                 or self.latest_depth is None or self.latest_info is None):
             return False
         if not self._depth_is_fresh(self.latest_depth, color_msg):
@@ -380,9 +390,12 @@ class YoloGraspPerceptionNode(Node):
         return True
 
     def _depth_is_fresh(self, depth_msg, color_msg):
-        accepted = self.depth_freshness.accept(
-            rclpy.time.Time.from_msg(depth_msg.header.stamp).nanoseconds,
-            rclpy.time.Time.from_msg(color_msg.header.stamp).nanoseconds)
+        depth_stamp = rclpy.time.Time.from_msg(depth_msg.header.stamp).nanoseconds
+        color_stamp = rclpy.time.Time.from_msg(color_msg.header.stamp).nanoseconds
+        if (self._placement_after_ns is not None
+                and min(color_stamp, depth_stamp) <= self._placement_after_ns):
+            return False
+        accepted = self.depth_freshness.accept(depth_stamp, color_stamp)
         if not accepted:
             self._log_depth_rejects()
         return accepted
@@ -399,20 +412,54 @@ class YoloGraspPerceptionNode(Node):
         return self.consistency_gate.evaluate(P_base, cls_name)
 
     # ---- 按需识别开关服务 ----
+    def _detection_enabled(self):
+        return self.enabled or self._placement_after_ns is not None
+
+    def _reset_detection(self):
+        self._pending_color = None
+        stamp = (rclpy.time.Time.from_msg(self.latest_depth.header.stamp).nanoseconds
+                 if self.latest_depth is not None else None)
+        self.depth_freshness.enable(stamp)
+        self.consistency_gate.reset()
+
     def _set_enabled_cb(self, request, response):
         self.enabled = bool(request.data)
         # 每次识别会话都从新的彩色帧开始，禁止沿用上次待配对的图像。
-        self._pending_color = None
-        if self.enabled:
-            stamp = (rclpy.time.Time.from_msg(self.latest_depth.header.stamp).nanoseconds
-                     if self.latest_depth is not None else None)
-            self.depth_freshness.enable(stamp)
-            self.consistency_gate.reset()
+        if self._placement_after_ns is None:
+            self._reset_detection()
         response.success = True
         response.message = '识别已开启' if self.enabled else '识别已关闭'
         self.get_logger().info(
             f'[开关] 按需识别: {"ON" if self.enabled else "OFF"}')
         return response
+
+    def _set_placement_enabled_cb(self, request, response):
+        # 此服务和帧回调在同一执行器中，模式切换不会与旧帧推理交错。
+        previous = self._detection_classes()
+        self._active_placement_class = (
+            self.get_parameter('placement_class').value.strip().lower() if request.data else None)
+        # 默认网络相机使用主机时间同步。拒绝开启前拍摄的彩色/深度帧，
+        # 包括仍留在消息队列中、开启后才被回调取出的帧。
+        self._placement_after_ns = self.get_clock().now().nanoseconds if request.data else None
+        self._reset_detection()
+        if previous != self._detection_classes() or not self._world_classes_applied:
+            self._world_classes_applied = self._apply_world_classes()
+        response.success = True
+        response.message = (f'放置参照物：{self._active_placement_class}'
+                            if request.data else '放置识别已关闭')
+        return response
+
+    def _validate_placement_class(self, parameters):
+        for parameter in parameters:
+            if parameter.name == 'placement_class':
+                label = parameter.value
+                if (not isinstance(label, str) or not label.strip()
+                        or ',' in label or label.strip().lower() == 'all'):
+                    return SetParametersResult(successful=False, reason='请输入一个具体的放置参照物类别')
+        return SetParametersResult(successful=True)
+
+    def _detection_classes(self):
+        return {self._active_placement_class} if self._placement_after_ns is not None else self.target_classes
 
     # ---- 目标类别切换回调 ----
     def _target_class_cb(self, msg):
@@ -426,14 +473,16 @@ class YoloGraspPerceptionNode(Node):
         self.target_classes = classes
         self.get_logger().info(f'[目标类别] 已切换为: {classes or "全部类别"}')
         # 同步更新世界模型提示词，否则模型还在用旧的类别检测
-        self._world_classes_applied = self._apply_world_classes()
+        if self._placement_after_ns is None:
+            self._world_classes_applied = self._apply_world_classes()
 
     def _apply_world_classes(self):
         """把当前目标类别同步给 YOLO-World 的提示词。
         空集合（全部类别）= 恢复模型默认的 COCO 全部类别。"""
         try:
-            if self.target_classes:
-                classes = sorted(self.target_classes)
+            target_classes = self._detection_classes()
+            if target_classes:
+                classes = sorted(target_classes)
                 log_text = f'提示词已设置为: {classes}'
             else:
                 classes = list(self._default_world_classes)
@@ -513,6 +562,8 @@ class YoloGraspPerceptionNode(Node):
             return
 
         # 4. 类别/置信度过滤，多个目标取深度最近的一个
+        placing = self._placement_after_ns is not None
+        target_classes = self._detection_classes()
         candidates = []
         all_detections = []  # 调试：记录所有原始检测
         for box in results.boxes:
@@ -520,7 +571,7 @@ class YoloGraspPerceptionNode(Node):
             cls_name = self.yolo_model.names[cls_id]
             conf = float(box.conf[0])
             all_detections.append(f'{cls_name}({conf:.2f})')
-            if self.target_classes and cls_name not in self.target_classes:
+            if target_classes and cls_name not in target_classes:
                 continue
             if conf < CONF_THRESHOLD:
                 continue
@@ -574,9 +625,6 @@ class YoloGraspPerceptionNode(Node):
         Z_c, xyxy, cls_name, conf, X_c, Y_c, u_center, v_center = best
         P_cam = np.array([X_c, Y_c, Z_c, 1.0])
 
-        # ---------------- 利用手眼标定转换到 法兰盘坐标系 (P_tool) ----------------
-        P_tool = self.T_cam_to_tool @ P_cam
-
         # ---------------- 结合机械臂实时 TF 转到 基座坐标系 (P_base) ----------------
         try:
             # 优先用图像拍摄时刻的 TF（机械臂运动时更准）；
@@ -609,7 +657,8 @@ class YoloGraspPerceptionNode(Node):
             T_tool_to_base[:3, 3] = t_vec
 
             # 最终算出基座坐标系下的目标 3D 位置 P_base
-            P_base = T_tool_to_base @ P_tool
+            T_cam_to_base = T_tool_to_base @ self.T_cam_to_tool
+            P_base = T_cam_to_base @ P_cam
             X_b, Y_b, Z_b = float(P_base[0]), float(P_base[1]), float(P_base[2])
 
         except Exception as e:
@@ -622,8 +671,7 @@ class YoloGraspPerceptionNode(Node):
         bottle_quat = None
         axis_h = None
         bottle_center = None
-        if self.mode == 'two_finger':
-            T_cam_to_base = T_tool_to_base @ self.T_cam_to_tool
+        if self.mode == 'two_finger' and not placing:
             bottle_quat, yaw_deg, elong, axis_h, bottle_center = \
                 estimate_bottle_axis(
                     xyxy, depth_img, fx, fy, cx, cy, T_cam_to_base)
@@ -677,6 +725,18 @@ class YoloGraspPerceptionNode(Node):
 
         # 灵巧手：未达成一致时不发布位姿，等下一帧
         if gate_pos is None:
+            return
+
+        if placing:
+            # 相机光学坐标的 +X 指向画面右侧。先沿 -X 平移 10 cm，
+            # 再用本帧手眼变换表达在基座系，不另加高度偏移。
+            target = gate_pos - PLACEMENT_LEFT_M * T_cam_to_base[:3, 0]
+            msg = PoseStamped()
+            msg.header.stamp = color_msg.header.stamp
+            msg.header.frame_id = BASE_FRAME
+            msg.pose.position.x, msg.pose.position.y, msg.pose.position.z = map(float, target)
+            msg.pose.orientation.w = 1.0
+            self.placement_pub.publish(msg)
             return
 
         X_b, Y_b, Z_b = gate_pos

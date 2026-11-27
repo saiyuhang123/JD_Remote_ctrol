@@ -81,6 +81,19 @@ ArmPanel::ArmPanel(const DesktopConfig &config, RosAdapter *ros, bool offline, Q
   setTarget_ = new QPushButton("设置目标类别");
   connect(setTarget_, &QPushButton::clicked, this, [this] { ros_->setArmTarget(target_->text()); });
   targetLayout->addRow("目标类别", target_); targetLayout->addRow(setTarget_); graspLayout->addLayout(targetLayout);
+  placementClass_ = new QLineEdit;
+  placementClass_->setObjectName("armPlacementClass");
+  placementClass_->setPlaceholderText("默认 bottle，例如 cup");
+  setPlacementClass_ = new QPushButton("应用放置参照物");
+  setPlacementClass_->setObjectName("armSetPlacementClass");
+  targetLayout->addRow("放置参照物", placementClass_);
+  targetLayout->addRow(setPlacementClass_);
+  connect(placementClass_, &QLineEdit::textChanged, this, [this] { refresh(); });
+  connect(setPlacementClass_, &QPushButton::clicked, this, [this] {
+    placementClassPending_ = true;
+    refresh();
+    ros_->setPlacementClass(placementClass_->text());
+  });
   auto *commands = new QGridLayout;
   const QStringList names{"张开", "闭合", "抓取", "抓取并保持", "放置", "Home", "Home2", "预备位"};
   const QStringList commandsName{"open", "close", "grasp", "grasp_hold", "place", "home", "home2", "ready"};
@@ -88,6 +101,10 @@ ArmPanel::ArmPanel(const DesktopConfig &config, RosAdapter *ros, bool offline, Q
     auto *button = new QPushButton(names.at(i));
     const auto command = commandsName.at(i);
     button->setObjectName("armCommand" + command);
+    if (command == "place") {
+      placeButton_ = button;
+      button->setToolTip("在 Home2 识别放置参照物，到画面左侧 10 cm 停稳后松爪");
+    }
     connect(button, &QPushButton::clicked, this, [this, command] { ros_->armCommand(command); });
     motionButtons_ << button; commands->addWidget(button, i/2, i%2);
   }
@@ -170,6 +187,8 @@ ArmPanel::ArmPanel(const DesktopConfig &config, RosAdapter *ros, bool offline, Q
     conflict_ = detected.size() > 1;
     const auto selection = value.value("selected").toString();
     const auto mode = !conflict_ && toolNames.contains(selection) ? selection : QString();
+    const bool readPlacement = mode != selectedMode_ || !ready_ || !statusAge_.isValid()
+        || statusAge_.elapsed() > statusTimeoutMs;
     if (mode != selectedMode_) poseStatus_->hide();
     selectedMode_ = mode;
     ready_ = value.value("ready").toBool() && !value.value("busy").toBool();
@@ -187,8 +206,30 @@ ArmPanel::ArmPanel(const DesktopConfig &config, RosAdapter *ros, bool offline, Q
     }
     statusAge_.start();
     refresh();
+    if (readPlacement && ready_ && !mode.isEmpty() && mode != "polish") {
+      if (!placementClassPending_) {
+        placementClass_->clear();
+        placementClass_->setModified(false);
+      }
+      ros_->readPlacementClass();
+    }
   });
   connect(ros_, &RosAdapter::requestFinished, this, [this](const QString &operation, bool ok, const QString &detail) {
+    if (operation == "placement_class_read") {
+      if (ok && !placementClass_->isModified() && !placementClassPending_)
+        placementClass_->setText(detail);
+      return;
+    }
+    if (operation == "placement_class_set") {
+      placementClassPending_ = false;
+      if (ok) {
+        placementClass_->setText(detail);
+        placementClass_->setModified(true);
+      }
+      status_->setText(ok ? "放置参照物已应用：" + detail : "设置放置参照物失败：" + detail);
+      refresh();
+      return;
+    }
     if (operation == "arm_emergency_stop") {
       armStopPending_ = false;
       armStopStatus_->setText(ok ? detail : "机械臂停止未确认。" + detail);
@@ -272,7 +313,7 @@ void ArmPanel::refresh() {
     saveHome_->setToolTip(polish ? "保存当前关节角，供打磨回位和导航收臂使用" :
                                   "保存机械臂当前关节角，供导航收臂使用");
     saveHome2_->setToolTip(polish ? "保存当前关节角，供打磨前拍照定位使用" :
-                                   "保存机械臂当前关节角，供抓取观察和归位使用");
+                                   "保存机械臂当前关节角，供抓取和放置观察使用");
   }
   const bool canSave = writes && pendingPoseTool_.isEmpty();
   saveHome_->setEnabled((gripper || polish) && canSave);
@@ -281,6 +322,10 @@ void ArmPanel::refresh() {
   target_->setEnabled(gripper && available);
   setTarget_->setEnabled(gripper && writes);
   for (auto *button : motionButtons_) button->setEnabled(gripper && writes);
+  placementClass_->setEnabled(gripper && writes && !placementClassPending_);
+  setPlacementClass_->setEnabled(placementClass_->isEnabled()
+                                && !placementClass_->text().trimmed().isEmpty());
+  placeButton_->setEnabled(gripper && writes && !placementClassPending_);
   polishRun_->setEnabled(polish && canSave);
   polishSimulate_->setEnabled(polish && canSave);
   polishHome_->setEnabled(polish && canSave);

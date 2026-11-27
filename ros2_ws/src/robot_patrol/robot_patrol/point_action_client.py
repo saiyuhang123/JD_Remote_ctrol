@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 import time
 
-from .models import PatrolError
+from .models import ARM_POINT_ACTION_LABELS, PatrolError
 
 
 class PointActionClient:
@@ -20,6 +20,10 @@ class PointActionClient:
         self.polish_timeout = float(polish_timeout)
         self.grasp = node.create_client(
             trigger_type, '/yolo_grasp/grasp_hold', callback_group=callback_group)
+        self.place = node.create_client(
+            trigger_type, '/yolo_grasp/place', callback_group=callback_group)
+        self.place_cancel = node.create_client(
+            trigger_type, '/yolo_grasp/cancel_place', callback_group=callback_group)
         self.polish = node.create_client(
             trigger_type, '/elite_polish/run', callback_group=callback_group)
         self.polish_cancel = node.create_client(
@@ -36,13 +40,13 @@ class PointActionClient:
         self._stop_accepted = False
 
     def run(self, action, _step, flags=None):
-        if action not in ('grasp', 'polish'):
+        if action not in ARM_POINT_ACTION_LABELS:
             return SimpleNamespace(success=False, error_code='INVALID_DATA',
                                    message='不支持的机械臂动作：' + action)
         if self._active_action:
             raise PatrolError('ARM_NOT_STOWED', '上一次机械臂动作尚未确认到达导航收臂位')
-        client = self.grasp if action == 'grasp' else self.polish
-        timeout = self.grasp_timeout if action == 'grasp' else self.polish_timeout
+        client = {'grasp': self.grasp, 'place': self.place, 'polish': self.polish}[action]
+        timeout = self.polish_timeout if action == 'polish' else self.grasp_timeout
         return self._call(client, timeout, action, flags)
 
     def depart(self, flags=None):
@@ -65,7 +69,7 @@ class PointActionClient:
             raise PatrolError('ARM_NOT_STOWED', '机械臂停止未确认，禁止收臂及继续导航')
         try:
             response = self._call(
-                self.grasp_home if action == 'grasp' else self.polish_home,
+                self.polish_home if action == 'polish' else self.grasp_home,
                 90.0, action, flags)
         except Exception as error:
             raise PatrolError('ARM_NOT_STOWED', f'机械臂返回导航收臂位异常：{error}') from error
@@ -76,18 +80,39 @@ class PointActionClient:
         self._stop_unconfirmed = False
         self._stop_accepted = False
 
-    def _stop(self, action):
+    def _cancel_placement(self):
+        if not self.place_cancel.service_is_ready():
+            return False
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            future = self.place_cancel.call_async(self._Trigger.Request())
+            while not future.done() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if not future.done():
+                break
+            if future.result().success:
+                return True
+            # 取消服务可能先于原动作回调被调度；等待原动作开始或结束。
+            if self._pending_motion is None or self._pending_motion.done():
+                break
+            time.sleep(0.05)
+        return False
+
+    def _stop(self, action, client):
         """Attempt a physical stop; request acknowledgement is not completion."""
         self._stop_unconfirmed = True
         self._stop_accepted = False
+        if client is self.place:
+            try:
+                if self._cancel_placement():
+                    return '已请求停止放置，收臂联锁保持'
+            except Exception:
+                pass
         try:
-            if action == 'grasp':
-                # kybot_grasp exposes no cancel/stop service. Its controller
-                # uses this topic for stopj too, but its workflow can send more
-                # moves afterwards. Keep the interlock latched for recovery.
+            if action != 'polish':
                 self.grasp_stop.publish(self._String(
                     data='def prog():\n    stopj(0.5)\nend'))
-                return '已尝试 stopj；抓取端无停止确认服务，联锁保持'
+                return '已尝试 stopj；机械臂无停止确认服务，联锁保持'
             if self.polish_cancel.service_is_ready():
                 future = self.polish_cancel.call_async(self._Trigger.Request())
                 deadline = time.monotonic() + 2.0
@@ -101,40 +126,43 @@ class PointActionClient:
         return '停止未确认，联锁保持'
 
     def _call(self, client, timeout, action, flags):
-        name = '抓取' if action == 'grasp' else '打磨'
+        name = ARM_POINT_ACTION_LABELS[action]
         if flags is not None and flags.cancel_requested:
             return SimpleNamespace(success=False, error_code='CANCELED',
                                    message=name + '已取消，未下发动作')
         if not client.wait_for_service(timeout_sec=2.0):
             return SimpleNamespace(success=False, error_code='ACTION_UNAVAILABLE',
                                    message=name + '服务未就绪')
+        if flags is not None and flags.cancel_requested:
+            return SimpleNamespace(success=False, error_code='CANCELED',
+                                   message=name + '已取消，未下发动作')
         # Register before sending: call_async itself can fail after dispatch.
         self._active_action = action
         try:
             future = client.call_async(self._Trigger.Request())
         except Exception as error:
-            detail = self._stop(action)
+            detail = self._stop(action, client)
             return SimpleNamespace(success=False, error_code='ACTION_FAILED',
                                    message=f'{error}；{detail}')
         self._pending_motion = future
         deadline = time.monotonic() + timeout
         while True:
             if flags is not None and flags.cancel_requested:
-                detail = self._stop(action)
+                detail = self._stop(action, client)
                 return SimpleNamespace(success=False, error_code='CANCELED',
                                        message=name + '已取消；' + detail)
             if future.done():
                 break
             if time.monotonic() >= deadline:
                 # Keep the future so the stow request waits for the active motion.
-                detail = self._stop(action)
+                detail = self._stop(action, client)
                 return SimpleNamespace(success=False, error_code='ACTION_TIMEOUT',
                                        message=name + '等待超时；' + detail)
             time.sleep(0.1)
         try:
             result = future.result()
         except Exception as error:
-            detail = self._stop(action)
+            detail = self._stop(action, client)
             return SimpleNamespace(success=False, error_code='ACTION_FAILED',
                                    message=f'{error}；{detail}')
         return SimpleNamespace(success=bool(result.success), error_code='' if result.success else 'ACTION_FAILED',

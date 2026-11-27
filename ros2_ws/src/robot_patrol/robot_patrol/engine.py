@@ -6,7 +6,9 @@ from typing import Any, Callable
 import threading
 import time
 
-from .models import PatrolError, RunRecord, RouteSnapshot, new_id, now_ns, point_action
+from .models import (
+    ARM_POINT_ACTION_LABELS, PatrolError, RunRecord, RouteSnapshot, new_id, now_ns, point_action,
+)
 from .store import PatrolStore
 
 # Mirrors patrol_interfaces/msg/PatrolStatus.msg.
@@ -266,6 +268,8 @@ class PatrolEngine:
                     if self.flags.cancel_requested:
                         return self._canceled(completed_loops, completed_steps)
                     attempt_index = 0
+                    action_name = point_action(step)
+                    arm_action_done = False
                     while True:
                         if self.flags.cancel_requested:
                             return self._canceled(completed_loops, completed_steps)
@@ -350,8 +354,7 @@ class PatrolEngine:
                         self._record_attempt(loop_index, step_index, attempt_index, step,
                                              "SUCCEEDED", actual, started_at)
                         self._emit_event('point_arrived')
-                        action_name = point_action(step)
-                        if action_name in ('grasp', 'polish'):
+                        if action_name in ARM_POINT_ACTION_LABELS and not arm_action_done:
                             if self.point_action_cb is None:
                                 return self._failed(
                                     completed_loops, completed_steps, 'ACTION_UNAVAILABLE',
@@ -359,7 +362,7 @@ class PatrolEngine:
                             self._set_status(
                                 state=STATE_INSPECTING, loop_index=loop_index,
                                 step_index=step_index, current_point_name=step.point_name,
-                                message='正在执行' + ('抓取' if action_name == 'grasp' else '打磨'))
+                                message='正在执行' + ARM_POINT_ACTION_LABELS[action_name])
                             self._emit_event('inspection_started')
                             try:
                                 outcome = self.point_action_cb(
@@ -370,7 +373,7 @@ class PatrolEngine:
                                     f'到点动作异常：{error}')
                             if self.flags.cancel_requested:
                                 return self._canceled(completed_loops, completed_steps)
-                            if self.flags.pause_requested or getattr(outcome, 'error_code', '') == 'PAUSED':
+                            if getattr(outcome, 'error_code', '') == 'PAUSED':
                                 if self._pause_and_wait(STATE_PAUSED) == 'CANCELED':
                                     return self._canceled(completed_loops, completed_steps)
                                 continue
@@ -379,9 +382,14 @@ class PatrolEngine:
                                     completed_loops, completed_steps,
                                     str(getattr(outcome, 'error_code', '') or 'ACTION_FAILED'),
                                     str(getattr(outcome, 'message', '') or '机械臂动作失败'))
+                            arm_action_done = True
                             self._set_status(state=STATE_DWELLING,
                                              message=str(getattr(outcome, 'message', '')))
                             self._emit_event('inspection_completed')
+                            if self.flags.pause_requested:
+                                if self._pause_and_wait(STATE_PAUSED) == 'CANCELED':
+                                    return self._canceled(completed_loops, completed_steps)
+                                continue
                         if bool(getattr(step, "inspection_enabled", False)) and self.inspection_cb:
                             self._set_status(
                                 state=STATE_INSPECTING, loop_index=loop_index,

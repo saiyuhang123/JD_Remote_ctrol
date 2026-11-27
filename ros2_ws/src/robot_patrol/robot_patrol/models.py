@@ -229,15 +229,18 @@ class InspectionResult:
     metadata: dict = field(default_factory=dict)
 
 
+ARM_POINT_ACTION_LABELS = {'grasp': '抓取', 'place': '放置', 'polish': '打磨'}
+
+
 def validate_point_action(action: str, inspection_enabled: bool = False) -> tuple[str, bool]:
     value = str(action or '').strip().lower()
-    if value not in ('', 'none', 'photo', 'grasp', 'polish'):
-        raise PatrolError('INVALID_DATA', '不支持的到点动作：' + value)
     if value == 'photo':
         return value, True
-    if value in ('none', 'grasp', 'polish'):
+    if value == 'none' or value in ARM_POINT_ACTION_LABELS:
         return value, False
-    return value, bool(inspection_enabled)
+    if not value:
+        return value, bool(inspection_enabled)
+    raise PatrolError('INVALID_DATA', '不支持的到点动作：' + value)
 
 
 def point_action(step: Any) -> str:

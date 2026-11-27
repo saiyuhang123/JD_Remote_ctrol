@@ -286,7 +286,9 @@ void PatrolPage::buildUi() {
   pointAction_ = new QComboBox(inspectionGroup);
   pointAction_->setObjectName("patrolPointAction");
   pointAction_->addItem("仅到达", "none"); pointAction_->addItem("到点拍照", "photo");
-  pointAction_->addItem("到点抓取", "grasp"); pointAction_->addItem("到点打磨", "polish");
+  pointAction_->addItem("到点抓取", "grasp");
+  pointAction_->addItem("到点放置", "place");
+  pointAction_->addItem("到点打磨", "polish");
   inspectionLayout->addWidget(pointAction_);
   auto *shotsGroup = new QGroupBox("拍摄视角（1～4×）", inspectionGroup);
   auto *shotsLayout = new QVBoxLayout(shotsGroup);
@@ -1032,6 +1034,7 @@ void PatrolPage::populatePoints() {
     pointsTable_->setItem(row, 2, readOnlyItem(QString::number(point.y, 'f', 3)));
     pointsTable_->setItem(row, 3, readOnlyItem(QString::number(point.yaw * 180.0 / kPi, 'f', 2)));
     const QString action = point.action == "grasp" ? QStringLiteral("到点抓取")
+        : point.action == "place" ? QStringLiteral("到点放置")
         : point.action == "polish" ? QStringLiteral("到点打磨")
         : point.inspectionEnabled ? QStringLiteral("云台抓拍巡检") : QStringLiteral("仅导航");
     pointsTable_->setItem(row, 4, readOnlyItem(action));
@@ -1191,6 +1194,7 @@ void PatrolPage::syncStepTable() {
     stepsTable_->setItem(row, 2, readOnlyItem(QString::number(step.y, 'f', 3)));
     stepsTable_->setItem(row, 3, readOnlyItem(QString::number(step.dwellSeconds, 'f', 1)));
     const QString action = step.action == "grasp" ? QStringLiteral("到点抓取")
+        : step.action == "place" ? QStringLiteral("到点放置")
         : step.action == "polish" ? QStringLiteral("到点打磨")
         : step.inspectionEnabled ? QStringLiteral("云台抓拍巡检") : QStringLiteral("仅导航");
     stepsTable_->setItem(row, 4, readOnlyItem(action));

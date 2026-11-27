@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 
 from kybot_grasp.perception_logic import (
     DepthFreshness, PoseConsistencyGate, project_depth, sample_depth)
@@ -57,6 +58,7 @@ def test_repeated_target_class_reuses_applied_world_prompts():
 
     updates = []
     node = SimpleNamespace(target_classes={'apple'}, _world_classes_applied=True,
+                           _placement_after_ns=None,
                            get_logger=lambda: SimpleNamespace(info=lambda _message: None))
 
     def apply_classes():
@@ -68,3 +70,83 @@ def test_repeated_target_class_reuses_applied_world_prompts():
         YoloGraspPerceptionNode._target_class_cb(node, SimpleNamespace(data=text))
     # The first real change fails to apply. Sending the same selection retries it.
     assert updates == [{'apple', 'cup'}, {'apple', 'cup'}, set()]
+
+
+@pytest.mark.parametrize('label', ['bottle', 'cup'])
+def test_placement_uses_fresh_configured_class_and_camera_left(label):
+    import rclpy
+    from geometry_msgs.msg import TransformStamped
+    from sensor_msgs.msg import Image
+    from kybot_grasp.yolo_grasp_perception import YoloGraspPerceptionNode
+
+    class Model:
+        names = {0: 'apple', 1: label}
+
+        def __call__(self, *_args, **_kwargs):
+            boxes = []
+            for class_id, bounds in [(0, [1, 1, 10, 10]), (1, [4, 4, 16, 16])]:
+                coords = SimpleNamespace(numpy=lambda bounds=bounds: np.array(bounds))
+                boxes.append(SimpleNamespace(cls=[class_id], conf=[0.9],
+                                             xyxy=[SimpleNamespace(cpu=lambda coords=coords: coords)]))
+            return [SimpleNamespace(boxes=boxes)]
+
+    # Image +X points toward base -Z here, so a left offset adds 10 cm in base Z.
+    tf = TransformStamped()
+    tf.transform.rotation.y = tf.transform.rotation.w = np.sqrt(0.5)
+    color = Image()
+    color.header.stamp.sec = 11
+    old_color = Image()
+    old_color.header.stamp.sec = 9
+    depth = Image()
+    depth.header.stamp.sec = 11
+    depth_pixels = np.full((22, 22), 2000, dtype=np.uint16)
+    messages, prompts = [], []
+    node = YoloGraspPerceptionNode.__new__(YoloGraspPerceptionNode)
+    node.mode = 'two_finger'
+    node.enabled = False
+    node.target_classes = {'apple'}
+    node._placement_after_ns = None
+    node._world_classes_applied = True
+    node.latest_depth = None
+    node.depth_freshness = DepthFreshness(node.mode)
+    node.consistency_gate = PoseConsistencyGate()
+    node.get_clock = lambda: SimpleNamespace(now=lambda: rclpy.time.Time(seconds=10))
+    placement_parameter = SimpleNamespace(name='placement_class', value=label)
+    node.get_parameter = lambda _name: placement_parameter
+    node.get_logger = lambda: SimpleNamespace(info=lambda _message: None)
+    node._apply_world_classes = lambda: prompts.append(node._detection_classes()) or True
+    node.yolo_model = Model()
+    node.T_cam_to_tool = np.eye(4)
+    node.tf_buffer = SimpleNamespace(lookup_transform=lambda *_args, **_kwargs: tf)
+    node.bridge = SimpleNamespace(
+        imgmsg_to_cv2=lambda msg, **_kwargs: (
+            np.zeros((22, 22, 3), dtype=np.uint8) if msg is color else depth_pixels),
+        cv2_to_imgmsg=lambda *_args, **_kwargs: None)
+    node.annotated_img_pub = SimpleNamespace(publish=lambda _message: None)
+    node.placement_pub = SimpleNamespace(publish=messages.append)
+    intrinsics = SimpleNamespace(k=[100., 0., 10., 0., 100., 10., 0., 0., 1.])
+
+    assert node._set_placement_enabled_cb(SimpleNamespace(data=True), SimpleNamespace()).success
+    # Editing the configured class takes effect at the next observation.
+    placement_parameter.value = 'vase'
+    assert not node._depth_is_fresh(depth, old_color)
+    assert not node._depth_is_fresh(old_color, color)
+    assert node._depth_is_fresh(depth, color)
+    node._target_class_cb(SimpleNamespace(data='book'))
+    node.perception_callback(color, depth, intrinsics)
+    assert len(messages) == 1
+    msg = messages[0]
+    assert msg.header.stamp == color.header.stamp
+    assert msg.header.frame_id == 'cs66_base_link'
+    sample = sample_depth(depth_pixels, [4, 4, 16, 16], node.mode)
+    camera_point = project_depth(sample, 100., 100., 10., 10.)
+    position = msg.pose.position
+    np.testing.assert_allclose([position.x, position.y, position.z],
+                               [camera_point[2], camera_point[1], .10 - camera_point[0]])
+    assert node._set_placement_enabled_cb(SimpleNamespace(data=False), SimpleNamespace()).success
+    assert not node._detection_enabled()
+    assert prompts == [{label}, {'book'}]
+    node._set_placement_enabled_cb(SimpleNamespace(data=True), SimpleNamespace())
+    assert prompts[-1] == {'vase'}
+    placement_parameter.value = '  '
+    assert not node._validate_placement_class([placement_parameter]).successful

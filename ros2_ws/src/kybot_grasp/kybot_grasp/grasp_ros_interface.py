@@ -1,5 +1,6 @@
 import threading
 import time
+from contextlib import contextmanager
 from functools import partial
 
 import rclpy
@@ -9,7 +10,7 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from sensor_msgs.msg import JointState
 from std_msgs.msg import Bool, String
 from std_srvs.srv import SetBool, Trigger
-from kybot_grasp.motion_confirmation import JOINT_NAMES, MotionCheck
+from kybot_grasp.motion_confirmation import JOINT_NAMES, MotionCheck, finite_vector
 
 
 class ArmStopped(RuntimeError):
@@ -23,6 +24,10 @@ class GraspRosInterface:
         self.callback_group = ReentrantCallbackGroup()
         self._arm_stop_latched = False
         self._script_lock = threading.Lock()
+        self._placing = False
+        self._place_canceled = False
+        self._release_started = False
+        self._placement_target = None
         self._arm_stop_sub = self.robot.create_subscription(
             Bool, '/elite_arm/emergency_stopped', self._on_arm_stop,
             QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL),
@@ -33,6 +38,8 @@ class GraspRosInterface:
             String, '/yolo/target_class', 10)
         self.robot.create_subscription(
             PoseStamped, '/target_object_pose', self._target_callback, 10)
+        self.robot.create_subscription(
+            PoseStamped, '/yolo/placement_target', self._placement_target_callback, 10)
         self.robot.create_subscription(
             String, '/qwen/perception_done', self._qwen_done_callback, 10)
         self.robot.create_subscription(
@@ -48,6 +55,8 @@ class GraspRosInterface:
             SetBool, '/vision_perception/set_enabled')
         self.yolo_perception_enable = self.robot.create_client(
             SetBool, '/yolo_perception/set_enabled')
+        self.placement_perception_enable = self.robot.create_client(
+            SetBool, '/yolo_perception/set_placement_enabled')
         self.qwen_perception_enable = self.robot.create_client(
             SetBool, '/qwen_perception/set_enabled')
         self.vision_backend = self.robot.create_client(
@@ -66,6 +75,8 @@ class GraspRosInterface:
             self.robot.create_service(
                 Trigger, '/yolo_grasp/' + name, callback,
                 callback_group=self.callback_group)
+        self.robot.create_service(Trigger, '/yolo_grasp/cancel_place', self._cancel_place,
+                                  callback_group=self.callback_group)
         for pose in ('home', 'home2'):
             name = f'/yolo_grasp/{controller.gripper.name}/save_{pose}'
             self.robot.create_service(
@@ -97,6 +108,38 @@ class GraspRosInterface:
     def check_arm_running(self):
         if self._arm_stop_latched:
             raise ArmStopped('机械臂软件急停保持中，动作已中止')
+        if self._place_canceled:
+            raise ArmStopped('放置已取消')
+
+    @contextmanager
+    def placement(self):
+        with self._script_lock:
+            self.check_arm_running()
+            self._placing = True
+        try:
+            yield
+            self.check_arm_running()
+        finally:
+            with self._script_lock:
+                self._placing = self._place_canceled = self._release_started = False
+
+    def begin_placement_release(self):
+        with self._script_lock:
+            self.check_arm_running()
+            self._release_started = True
+
+    def _cancel_place(self, _request, response):
+        with self._script_lock:
+            if not self._placing or self._release_started:
+                response.success = False
+                response.message = '已开始松爪' if self._release_started else '当前未执行放置'
+                return response
+            self._place_canceled = True
+            if not self._arm_stop_latched:
+                self.script_pub.publish(String(data='def prog():\n    stopj(0.5)\nend'))
+        response.success = True
+        response.message = '已请求停止放置'
+        return response
 
     def _guard_arm_stop(self, callback):
         def handle(request, response):
@@ -125,6 +168,15 @@ class GraspRosInterface:
         self.controller.update_target(
             (position.x, position.y, position.z),
             (orientation.x, orientation.y, orientation.z, orientation.w))
+
+    def _placement_target_callback(self, message):
+        if message.header.frame_id != 'cs66_base_link':
+            return
+        stamp = message.header.stamp
+        p = message.pose.position
+        target = finite_vector((p.x, p.y, p.z), 3)
+        if target is not None:
+            self._placement_target = (stamp.sec * 1000000000 + stamp.nanosec, target)
 
     def _qwen_done_callback(self, message):
         self.controller.update_qwen_done(message.data)
@@ -261,10 +313,13 @@ class GraspRosInterface:
         if client is None:
             self.robot.get_logger().warning('感知开关服务未就绪')
             return False
+        return self._switch_perception(client, enabled, 15.0 if enabled else 3.0)
+
+    def _switch_perception(self, client, enabled, timeout):
         action = '开启' if enabled else '关闭'
         # A genuine YOLO-World category change can spend about 10 seconds
         # rebuilding the text embeddings before the enable service runs.
-        deadline = time.monotonic() + (15.0 if enabled else 3.0)
+        deadline = time.monotonic() + timeout
         try:
             future = client.call_async(SetBool.Request(data=bool(enabled)))
             while not future.done() and time.monotonic() < deadline:
@@ -280,6 +335,34 @@ class GraspRosInterface:
         if not response.success:
             self.robot.get_logger().warning(f'感知{action}被拒绝 {response.message}')
         return response.success
+
+    def find_placement_target(self, timeout=12.0):
+        client = self.placement_perception_enable
+        if not client.wait_for_service(timeout_sec=3.0):
+            return None, '放置参照物识别服务未就绪'
+        self.check_arm_running()
+        self._placement_target = None
+        started_ns = self.robot.get_clock().now().nanoseconds
+        target = None
+        try:
+            if not self._switch_perception(client, True, timeout=15.0):
+                return None, '开启放置参照物识别失败'
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                self.check_arm_running()
+                sample = self._placement_target
+                if sample is not None and sample[0] >= started_ns:
+                    target = sample[1]
+                    break
+                time.sleep(0.05)
+        finally:
+            # 恢复原抓取类别也可能需要重新生成 YOLO-World 提示词。
+            closed = self._switch_perception(client, False, timeout=15.0)
+        if not closed:
+            return None, '关闭放置参照物识别未确认'
+        if target is None:
+            return None, 'Home2 新画面中未取得放置参照物的有效深度定位'
+        return target, ''
 
     def get_backend(self):
         if self.vision_backend.service_is_ready():

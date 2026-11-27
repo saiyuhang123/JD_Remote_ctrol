@@ -1,6 +1,7 @@
 """Run directly with Python; extract business methods without importing ROS."""
 
 import ast
+from contextlib import contextmanager
 import importlib.util
 import math
 from pathlib import Path
@@ -40,7 +41,7 @@ class Clock:
 def business_class(path, name, clock, methods=None, **injected):
     """Execute original class/method AST only; no production imports or nodes."""
     tree = ast.parse((PACKAGE / path).read_text(encoding='utf-8'))
-    namespace = dict(np=np, time=clock, threading=threading, ABC=ABC,
+    namespace = dict(np=np, time=clock, threading=threading, ABC=ABC, contextmanager=contextmanager,
                      abstractmethod=abstractmethod, MotionCheck=motion.MotionCheck,
                      MotionFeedback=motion.MotionFeedback)
     for node in tree.body:

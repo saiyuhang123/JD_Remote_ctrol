@@ -175,7 +175,9 @@ InspectionTargetPage::InspectionTargetPage(PatrolClient *client, bool offline,
   inspect_=new QCheckBox("到达后抓拍识别",form); inspect_->setObjectName("inspectionTargetEnabled"); inspect_->setChecked(true); left->addWidget(inspect_);
   action_=new QComboBox(form); action_->setObjectName("inspectionTargetAction");
   action_->addItem("仅到达","none"); action_->addItem("到点拍照","photo");
-  action_->addItem("到点抓取","grasp"); action_->addItem("到点打磨","polish");
+  action_->addItem("到点抓取","grasp");
+  action_->addItem("到点放置","place");
+  action_->addItem("到点打磨","polish");
   action_->setCurrentIndex(1); left->addWidget(action_);
   auto *settings=new QFormLayout;
   preset_=new QSpinBox(form); preset_->setObjectName("inspectionTargetPreset"); preset_->setRange(1,255);
@@ -262,7 +264,7 @@ void InspectionTargetPage::refreshPoints() {
   bool found=selectedPointId_.isEmpty();
   for (const auto &point:client_->points()) {
     if (point.mapId!=map_.mapId) continue;
-    const QString label=point.action=="grasp"?"抓取":point.action=="polish"?"打磨":
+    const QString label=point.action=="grasp"?"抓取":point.action=="place"?"放置":point.action=="polish"?"打磨":
       (point.inspectionEnabled || point.action=="photo")?"巡检":"仅到达";
     points_->addItem(point.name+" · "+label,point.pointId);
     if (point.pointId==selectedPointId_ && point.revision==selectedPointRevision_) {found=true; points_->setCurrentIndex(points_->count()-1);}

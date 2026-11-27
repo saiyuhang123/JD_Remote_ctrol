@@ -189,8 +189,8 @@ class GlobalLocalizationNode(Node):
             return
         self._scan_stamp = stamp
         msg.header.frame_id = 'lio_odom'
-        # 纯可视化话题, RViz 没订阅时跳过重发 (省每帧几百 KB 的序列化/传输)
-        if self.pub_pc_in_map.get_subscription_count():
+        # RViz 固定在 map。首次 ICP 成功后才有 map 到 lio_odom 的 TF。
+        if self.initialized and self.pub_pc_in_map.get_subscription_count():
             self.pub_pc_in_map.publish(msg)
 
         pts = self.pc2_to_array(msg)

@@ -6,6 +6,8 @@
 #include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
 #include <geometry_msgs/msg/twist.hpp>
 #include <nav_msgs/msg/odometry.hpp>
+#include <rcl_interfaces/srv/get_parameters.hpp>
+#include <rcl_interfaces/srv/set_parameters_atomically.hpp>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <nav2_msgs/action/navigate_to_pose.hpp>
@@ -705,6 +707,29 @@ void RosAdapter::setPolishToolEnabled(bool enabled) {
 void RosAdapter::setArmTarget(const QString &target) {
   if (target.trimmed().isEmpty()) { emit message("抓取目标类别不能为空"); return; }
   impl_->armTarget->publish(std_msgs::msg::String().set__data(target.trimmed().toStdString()));
+}
+void RosAdapter::readPlacementClass() {
+  using Get = rcl_interfaces::srv::GetParameters;
+  auto request = std::make_shared<Get::Request>();
+  request->names = {"placement_class"};
+  impl_->request<Get>("placement_class_read", "/yolo_grasp_perception_node/get_parameters",
+    request, [this](auto response) {
+      const bool ok = response->values.size() == 1 &&
+          response->values.front().type == rcl_interfaces::msg::ParameterType::PARAMETER_STRING;
+      emit requestFinished("placement_class_read", ok,
+          ok ? QString::fromStdString(response->values.front().string_value) : QString());
+    });
+}
+void RosAdapter::setPlacementClass(const QString &target) {
+  using Set = rcl_interfaces::srv::SetParametersAtomically;
+  const auto label = target.trimmed().toLower();
+  auto request = std::make_shared<Set::Request>();
+  request->parameters.push_back(rclcpp::Parameter("placement_class", label.toStdString()).to_parameter_msg());
+  impl_->request<Set>("placement_class_set", "/yolo_grasp_perception_node/set_parameters_atomically",
+    request, [this, label](auto response) {
+      emit requestFinished("placement_class_set", response->result.successful,
+          response->result.successful ? label : QString::fromStdString(response->result.reason));
+    });
 }
 void RosAdapter::publishVoicePtt(const QString &command) {
   if (command != "start" && command != "stop") { emit message("不支持的语音输入命令：" + command); return; }

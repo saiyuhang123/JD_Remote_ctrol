@@ -81,15 +81,18 @@ def test_action_exception_keeps_interlock(phase):
     assert error.value.code == 'ARM_NOT_STOWED'
 
 
-@pytest.mark.parametrize('action', ['grasp', 'polish'])
+@pytest.mark.parametrize('action,service,home', [
+    ('grasp', '/yolo_grasp/grasp_hold', '/yolo_grasp/stow'),
+    ('place', '/yolo_grasp/place', '/yolo_grasp/stow'),
+    ('polish', '/elite_polish/run', '/elite_polish/home'),
+])
 @pytest.mark.parametrize('operation', ['cancel', 'timeout'])
-def test_cancel_and_timeout_attempt_real_stop_and_keep_home_required(action, operation):
+def test_cancel_and_timeout_attempt_real_stop_and_keep_home_required(
+        action, service, home, operation):
     node = FakeActionNode()
     client = make_action_client(node, grasp_timeout=0., polish_timeout=0.)
     flags = ControlFlags()
     pending = Future()
-    service = '/yolo_grasp/grasp_hold' if action == 'grasp' else '/elite_polish/run'
-    home = '/yolo_grasp/stow' if action == 'grasp' else '/elite_polish/home'
 
     def dispatch(_request):
         if operation == 'cancel':
@@ -102,6 +105,9 @@ def test_cancel_and_timeout_attempt_real_stop_and_keep_home_required(action, ope
     if action == 'grasp':
         assert [msg.data for msg in node.scripts] == ['def prog():\n    stopj(0.5)\nend']
         assert '无停止确认服务' in result.message
+    elif action == 'place':
+        assert node.clients['/yolo_grasp/cancel_place'].calls == 1
+        assert not node.scripts
     else:
         assert node.clients['/elite_polish/cancel'].calls == 1
     assert client._active_action == action
@@ -112,10 +118,10 @@ def test_cancel_and_timeout_attempt_real_stop_and_keep_home_required(action, ope
     assert error.value.code == 'ARM_NOT_STOWED'
     assert node.clients[home].calls == 0, 'Stow must wait for the active workflow'
     pending.set_result(NS(success=True, message='late response'))
-    if action == 'grasp':
+    if action != 'polish':
         with pytest.raises(PatrolError):
             client.depart()
-        assert client._active_action == 'grasp', 'late success is no stop acknowledgement'
+        assert client._active_action == action, 'late success is no stop acknowledgement'
     else:
         client.depart()
         assert client._active_action == ''

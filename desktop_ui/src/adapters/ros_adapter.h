@@ -63,6 +63,8 @@ public:
   void polishCommand(const QString &command);
   void setPolishToolEnabled(bool enabled);
   void setArmTarget(const QString &target);
+  void readPlacementClass();
+  void setPlacementClass(const QString &target);
   void publishVoicePtt(const QString &command);
 signals:
   void snapshot(const RobotSnapshot &value);

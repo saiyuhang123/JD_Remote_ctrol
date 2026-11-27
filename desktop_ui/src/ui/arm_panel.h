@@ -28,8 +28,10 @@ private:
   ProcessManager *process_;
   QLabel *status_, *selected_;
   QLabel *armStopStatus_;
-  QLineEdit *target_;
+  QLineEdit *target_, *placementClass_;
   QPushButton *start_, *stop_, *setTarget_, *statusButton_;
+  QPushButton *setPlacementClass_, *placeButton_;
+  bool placementClassPending_ = false;
   QPushButton *polishRun_, *polishSimulate_, *polishCancel_, *polishHome_;
   QPushButton *polishToolOn_, *polishToolOff_;
   QPushButton *emergencyStop_;

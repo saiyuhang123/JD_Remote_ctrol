@@ -52,6 +52,7 @@ class WorkflowPolicy:
     observation_label: str = '地面拍照观察位姿'
     require_grasp_confirmation: bool = True
     side_approach: bool = False
+    upward_contact_threshold: float | None = None
 
 
 # 三种夹爪的默认导航收臂姿态，按 CS66 的 J1 至 J6 顺序记录，单位弧度。
@@ -87,6 +88,7 @@ WORKFLOWS = {
         home2_joints=SOFT_TOUCH_HOME2_JOINTS, joint_space_motion=True,
         force_dive_total=0.40, lift_before_close=0.006,
         top_down_reshoot=True, pressure_confirmation=True,
+        upward_contact_threshold=5.0,
         observation_label='柔触 Home2 观察位姿'),
 }
 

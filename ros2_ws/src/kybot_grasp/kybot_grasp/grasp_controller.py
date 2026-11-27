@@ -19,7 +19,7 @@ import rclpy
 from rclpy.executors import MultiThreadedExecutor
 from kybot_grasp.grasp_workflow import GraspPhase, world_offset
 from kybot_grasp.home_poses import HomePoseStore
-from kybot_grasp.motion_confirmation import MotionCheck, MotionFeedback
+from kybot_grasp.motion_confirmation import MotionCheck, MotionFeedback, finite_vector
 
 from elite_robot_example.robot_cartesian_control import (
     RobotCartesianControl,
@@ -128,15 +128,11 @@ OBSERVE_WAIT = 5.0         # 观察位姿等待检测的时间（秒）
 SHOULDER_Z = 0.1625
 ARM_REACH = 0.92
 
-# 放置位姿保存在本车可写数据目录，安装目录只保留初始模板。
+# 示教的 Home 和 Home2 位姿保存在本车可写数据目录。
 GRASP_DATA_DIR = os.path.join(os.environ.get('ROBOT_PROJECT_ROOT', os.path.expanduser('~/Remote_ctrol')),
                               'data', 'kybot_grasp')
 os.makedirs(GRASP_DATA_DIR, exist_ok=True)
-PLACE_POSE_FILE = os.path.join(GRASP_DATA_DIR, 'place_pose.json')
 HOME_POSES_FILE = os.path.join(GRASP_DATA_DIR, 'home_poses.json')
-if not os.path.exists(PLACE_POSE_FILE):
-    import shutil
-    shutil.copy2(os.path.join(GRASP_SHARE, 'config', 'place_pose.json'), PLACE_POSE_FILE)
 
 
 def quat_to_rotvec(x, y, z, w):
@@ -197,32 +193,6 @@ class YoloGrasp:
                     calib['t_cam2tool']).flatten()
             except Exception as e:
                 print(f"读取手眼标定 {HAND_EYE_JSON} 失败: {e}（补拍将禁用）")
-
-        # ---- 放置位姿（关节角，按 j 示教）----
-        self.place_joints = None
-        if os.path.exists(PLACE_POSE_FILE):
-            try:
-                import json as _json
-                with open(PLACE_POSE_FILE) as f:
-                    self.place_joints = list(_json.load(f))
-                print(f"已从 {PLACE_POSE_FILE} 加载放置位姿")
-            except Exception as e:
-                print(f"读取 {PLACE_POSE_FILE} 失败: {e}（按 j 重新示教）")
-
-    # ---------------- 放置位姿示教 ----------------
-    def teach_place_pose(self):
-        """把机械臂（手动/GUI）摆到放置位姿后调用，记录当前关节角。"""
-        self.spin(10)
-        q = self.robot.get_joint_positions()
-        if q is None:
-            print("  无法获取关节角，示教失败")
-            return
-        self.place_joints = [float(v) for v in q]
-        import json as _json
-        with open(PLACE_POSE_FILE, 'w') as f:
-            _json.dump(self.place_joints, f)
-        print(f"  放置位姿已记录到 {PLACE_POSE_FILE}")
-        print(f"  关节角 = {np.round(self.place_joints, 4)}")
 
     def save_home_pose(self, pose):
         check = MotionCheck(self.motion_feedback)
@@ -312,22 +282,24 @@ class YoloGrasp:
                              v=FORCE_DIVE_V, threshold=FORCE_THRESHOLD,
                              contact_dir_flange=None,
                              proj_threshold=FORCE_PROJ_THRESHOLD,
-                             joint_space=False):
+                             joint_space=False, *, upward_contact_threshold=None):
         """慢速分段下探：每走一小步检查力变化，触力即停。
-        停止判据（任一满足）：
-          - 力变化模长 > threshold（硬保护，任意方向大力）
-          - 力变化在接触方向上的投影 > proj_threshold 连续 FORCE_PROJ_HITS 次
-            （软接触判据；contact_dir_flange 为接触力方向在法兰系
-            下的单位向量，None 则关闭投影判据）
+        柔触用带符号的向上投影达到 upward_contact_threshold 判定接触。
+        默认判据为力变化模长超过 threshold，或投影绝对值连续超阈值。
+        contact_dir_flange 为世界向上在法兰系的单位向量。
         joint_space=True（two_finger/soft_touch 地面抓取）：每步用 IK+movej，
         不经过控制器 movel 的笛卡尔插补。
         返回 True=触力停止，False=走满行程未触力，None=出错。"""
+        if upward_contact_threshold is not None and contact_dir_flange is None:
+            print("   !! 缺少向上力投影方向")
+            return None
         base = self._force_baseline()
         if base is None:
             print(f"   !! 力传感器无数据（{FT_TOPIC}）")
             return None
-        print(f"   [力控] 零点 {np.round(base, 2)}，模长阈值 {threshold}N，"
-              f"投影阈值 {proj_threshold}N，"
+        thresholds = (f"向上力阈值 {upward_contact_threshold}N" if upward_contact_threshold is not None
+                      else f"模长阈值 {threshold}N，投影阈值 {proj_threshold}N")
+        print(f"   [力控] 零点 {np.round(base, 2)}，{thresholds}，"
               f"步长 {step*1000:.0f}mm，行程 {max_dist*1000:.0f}mm")
         traveled = 0.0
         max_df = 0.0
@@ -351,32 +323,28 @@ class YoloGrasp:
                     dvec = self.latest_force - base
                     df = float(np.linalg.norm(dvec))
                     max_df = max(max_df, df)
-                    if df > threshold:
-                        print(f"   [力控] 硬触发 {df:.1f}N > {threshold}N，停止下探"
-                              f"（已下探 {traveled*1000:.0f}mm）")
+                    trigger = None
+                    if upward_contact_threshold is None and df > threshold:
+                        trigger = f"硬触发 {df:.1f}N > {threshold}N"
+                    elif contact_dir_flange is not None:
+                        proj = float(dvec @ contact_dir_flange)
+                        proj_min = min(proj_min, proj)
+                        proj_max = max(proj_max, proj)
+                        if upward_contact_threshold is not None:
+                            if proj >= upward_contact_threshold:
+                                trigger = f"向上触力 {proj:.1f}N ≥ {upward_contact_threshold}N"
+                        else:
+                            proj_hits = proj_hits + 1 if abs(proj) > proj_threshold else 0
+                            if proj_hits >= FORCE_PROJ_HITS:
+                                trigger = f"软接触触发（投影 {proj:.1f}N 连续 {proj_hits} 次）"
+                    if trigger is not None:
+                        print(f"   [力控] {trigger}，停止下探（已下探 {traveled*1000:.0f}mm）")
                         if joint_space:
                             self.send_stopj()
                         else:
                             self.send_stopl()
                         time.sleep(0.3)
                         return True
-                    if contact_dir_flange is not None:
-                        proj = float(dvec @ contact_dir_flange)
-                        proj_min = min(proj_min, proj)
-                        proj_max = max(proj_max, proj)
-                        # abs：传感器力方向约定不明，接触/拉扯都触发
-                        proj_hits = proj_hits + 1 \
-                            if abs(proj) > proj_threshold else 0
-                        if proj_hits >= FORCE_PROJ_HITS:
-                            print(f"   [力控] 软接触触发（投影 {proj:.1f}N "
-                                  f"连续 {proj_hits} 次），停止下探"
-                                  f"（已下探 {traveled*1000:.0f}mm）")
-                            if joint_space:
-                                self.send_stopj()
-                            else:
-                                self.send_stopl()
-                            time.sleep(0.3)
-                            return True
                 if motion_check.poll() == 'done':
                     break
                 time.sleep(0.01)
@@ -1124,7 +1092,8 @@ class YoloGrasp:
         contact = self.force_guided_descend(
             -V_UP_IN_BASE, dive_total,
             contact_dir_flange=contact_dir_flange,
-            joint_space=joint_space)
+            joint_space=joint_space,
+            upward_contact_threshold=self.workflow.upward_contact_threshold)
         if contact is None:
             return False, "力传感器异常或无法读取位姿"
         if not contact:
@@ -1324,39 +1293,50 @@ class YoloGrasp:
 
     def place(self):
         self.run_state.advance(GraspPhase.PLACING)
-        ok, message = self._run_place()
+        try:
+            with self.ros.placement():
+                ok, message = self._run_place()
+        except Exception as error:
+            ok, message = False, f'放置中止：{error}'
         self.run_state.finish(ok, message)
         return ok, message
 
     def _run_place(self):
-        """移动到示教放置位姿 → 张手放下 → 退回 Home2 收拢位姿。返回 (成功与否, 描述)。"""
-        print(f"\n======= 开始放置流程 [{self.gripper.name}] =======")
-        if self.place_joints is None:
-            print("   !! 放置位姿未示教，请先按 j 示教")
-            return False, "放置位姿未示教"
+        """从 Home2 的新画面定位瓶旁放置点，到位停稳后松爪。"""
+        if self.home2() is not True:
+            return False, '到 Home2 失败：' + self.last_motion_error
+        self.spin(10)
+        target, detail = self.ros.find_placement_target()
+        if target is None:
+            return False, detail
+        target_tip = np.asarray(target, dtype=float)
 
-        # 1. movej 到放置位姿
-        print("1. movej 到放置位姿...")
-        self.send_movej(self.place_joints)
-        if not self.wait_motion_done(**self._motion_target):
-            print("   !! 运动超时，放弃")
-            return False, "movej 到放置位姿超时"
+        # 保持 Home2 的法兰朝向。由各夹爪 TCP 偏置反算放置时的法兰坐标。
+        q_home2 = self.workflow.home2_joints
+        _, rotation = cs66_forward_kinematics(q_home2)
+        tool_offset = self.gripper.tcp_transform[:3, 3]
+        flange = target_tip - rotation @ tool_offset
+        distance = np.linalg.norm(flange - np.array([0.0, 0.0, SHOULDER_Z]))
+        if distance > ARM_REACH:
+            return False, f'放置点不可达（距肩关节 {distance:.2f}m）'
+        joints = finite_vector(cs66_inverse_kinematics(flange, rotation, q_home2), 6)
+        if joints is None:
+            return False, '放置点逆解失败'
+        fk_position, fk_rotation = cs66_forward_kinematics(joints)
+        tip_error = np.linalg.norm(fk_position + fk_rotation @ tool_offset - target_tip)
+        angle_error = Rot.from_matrix(fk_rotation.T @ rotation).magnitude()
+        if tip_error > 0.003 or angle_error > 0.02:
+            return False, (f'放置点不可达（逆解位置误差 {tip_error * 1000:.1f}mm，'
+                           f'姿态误差 {math.degrees(angle_error):.1f}°）')
 
-        # 2. 张手放下
-        print(f"2. 张开 [{self.gripper.name}] 放下物体...")
+        print(f'放置点 TCP（基座系）：{np.round(target_tip, 4)} m')
+        self.send_movej(joints)
+        if not self.wait_motion_done(target_joints=joints, joint_tolerance=0.003):
+            return False, '放置点到位未确认：' + self.last_motion_error
+        self.ros.begin_placement_release()
         if self.gripper.open() is not True:
-            print("   !! 张开失败，禁止回 Home2（物体可能仍被夹持）")
-            return False, "张开放置失败，禁止回 Home2（物体可能仍被夹持）"
-        time.sleep(self.gripper.close_delay)
-
-        # 3. 放置后退回 Home2。
-        print("3. 退回 Home2 位姿...")
-        self.send_movej(self.workflow.home2_joints)
-        if not self.wait_motion_done(**self._motion_target):
-            return False, "退回 Home2 超时（物体已放下）"
-
-        print(f"======= 放置完成 [{self.gripper.name}] =======\n")
-        return True, "放置完成"
+            return False, '夹爪松开未确认：' + (self.gripper.last_error or '缺少张开反馈')
+        return True, '已在 Home2 画面中参照物左侧 10 cm 到位并松爪'
 
     def resend_external_script(self):
         self.ros.resend_external_script()
@@ -1425,7 +1405,7 @@ def main():
     print(f"  IK: {g.gripper.ik_mode}  偏移: {g.gripper.grasp_offset_world}")
     print(f"  工具长度: {g.gripper.tool_length:.3f}m")
     print("  键盘: g=抓取  o=张开  c=闭合  p=打印目标  f=打印力  h=导航 Home  2=Home2  r=预备位姿")
-    print("        j=示教放置位姿  l=放置  e=开关持续识别(调试)  t=切换目标类别  q=退出")
+    print("        l=视觉放置  e=开关持续识别(调试)  t=切换目标类别  q=退出")
     print("  ROS服务: /yolo_grasp/grasp /grasp_hold /open /close /home /home2 /ready /place /status")
     print("  注意: 识别默认关闭（按需识别），抓取时自动临时开启；"
           "调试看图像/目标请先按 e 开启")
@@ -1480,8 +1460,6 @@ def main():
                         else:
                             print(f"  力: {np.round(g.latest_force, 2)}N  "
                                   f"幅值: {np.linalg.norm(g.latest_force):.2f}N")
-                    elif cmd == 'j':
-                        g.teach_place_pose()
                     elif cmd == 'e':
                         g.perception_on = not getattr(g, 'perception_on', False)
                         if g._set_perception(g.perception_on):
@@ -1496,7 +1474,7 @@ def main():
                         pass
                     else:
                         print("  未知命令。g=抓取 o=张开 c=闭合 p=打印 f=打印力 "
-                              "h=导航 Home 2=Home2 r=预备 j=示教放置 l=放置 "
+                              "h=导航 Home 2=Home2 r=预备 l=视觉放置 "
                               "e=开关识别 t=切换目标 q=退出")
             except KeyboardInterrupt:
                 pass

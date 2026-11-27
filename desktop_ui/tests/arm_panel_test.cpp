@@ -5,6 +5,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QLineEdit>
 #include <QPushButton>
 #include <QSignalSpy>
 #include <QTest>
@@ -79,13 +80,21 @@ private slots:
     using Trigger = std_srvs::srv::Trigger;
     using SetBool = std_srvs::srv::SetBool;
     auto node = rclcpp::Node::make_shared("arm_panel_fixture");
+    auto perception = rclcpp::Node::make_shared("yolo_grasp_perception_node");
+    perception->declare_parameter<std::string>("placement_class", "bottle");
     auto publisher = node->create_publisher<std_msgs::msg::String>("/kybot_grasp/status", 10);
-    int graspCalls = 0, polishCalls = 0, simulationCalls = 0;
+    int graspCalls = 0, placeCalls = 0, polishCalls = 0, simulationCalls = 0;
     auto graspService = node->create_service<Trigger>("/yolo_grasp/grasp_hold",
       [&](const Trigger::Request::SharedPtr, Trigger::Response::SharedPtr response) {
         ++graspCalls;
         response->success = true;
         response->message = "抓取测试已完成";
+      });
+    auto placeService = node->create_service<Trigger>("/yolo_grasp/place",
+      [&](const Trigger::Request::SharedPtr, Trigger::Response::SharedPtr response) {
+        ++placeCalls;
+        response->success = true;
+        response->message = "放置测试已完成";
       });
     auto polishService = node->create_service<Trigger>("/elite_polish/run",
       [&](const Trigger::Request::SharedPtr, Trigger::Response::SharedPtr response) {
@@ -131,6 +140,7 @@ private slots:
     }
     rclcpp::executors::SingleThreadedExecutor executor;
     executor.add_node(node);
+    executor.add_node(perception);
     const QString root = DESKTOP_UI_SOURCE_DIR;
     const auto config = DesktopConfig::load(root + "/config/desktop.json", root, root);
     RosAdapter ros(config);
@@ -140,6 +150,9 @@ private slots:
     auto *graspControls = panel.findChild<QWidget *>("armGripperControls");
     auto *polishControls = panel.findChild<QWidget *>("armPolishControls");
     auto *grasp = panel.findChild<QPushButton *>("armCommandgrasp_hold");
+    auto *place = panel.findChild<QPushButton *>("armCommandplace");
+    auto *placementClass = panel.findChild<QLineEdit *>("armPlacementClass");
+    auto *applyPlacement = panel.findChild<QPushButton *>("armSetPlacementClass");
     auto *polish = panel.findChild<QPushButton *>("polishRun");
     auto *simulate = panel.findChild<QPushButton *>("polishSimulate");
     auto *toolOn = panel.findChild<QPushButton *>("polishToolOn");
@@ -212,8 +225,15 @@ private slots:
       const QString name = tool == "linkerhand" ? "灵巧手" : tool == "soft_touch" ? "柔触三指气爪" : "二指夹爪";
       publish(tool, QJsonArray{tool}, true, "检测完成");
       QTRY_COMPARE(selection->text(), "当前末端：" + name);
+      const auto previousClass = QString::fromStdString(perception->get_parameter("placement_class").as_string());
+      QTRY_COMPARE(([&] { executor.spin_some(); return placementClass->text(); })(), previousClass);
+      placementClass->setText(" CUP ");
+      applyPlacement->click();
+      QTRY_COMPARE(([&] { executor.spin_some(); return status->text(); })(), QString("放置参照物已应用：cup"));
+      QCOMPARE(QString::fromStdString(perception->get_parameter("placement_class").as_string()), QString("cup"));
       QVERIFY(!graspControls->isHidden() && polishControls->isHidden());
       QVERIFY(grasp->isEnabled() && !polish->isEnabled());
+      QVERIFY(place->isEnabled());
       QVERIFY(!simulate->isEnabled());
       QVERIFY(!toolOn->isEnabled() && !toolOff->isEnabled());
       QCOMPARE(poseSettings->title(), name + "位姿设置");
@@ -224,6 +244,10 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(([&] { executor.spin_some(); return poseCalls.contains(tool + "/" + pose); })(), 3000);
         QTRY_COMPARE(poseStatus->text(), tool + " " + pose + " 已保存");
       }
+      const int expected = placeCalls + 1;
+      place->click();
+      QTRY_COMPARE_WITH_TIMEOUT(([&] { executor.spin_some(); return placeCalls; })(), expected, 3000);
+      QTRY_COMPARE(status->text(), QString("放置测试已完成"));
     }
     grasp->click();
     QTRY_COMPARE_WITH_TIMEOUT(([&] { executor.spin_some(); return graspCalls; })(), 1, 3000);

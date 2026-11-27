@@ -187,7 +187,7 @@ TOOL_SCHEMAS = [
         'type': 'function',
         'function': {
             'name': 'place',
-            'description': '把机械臂抓着的物体放到示教放置位并松手, 返回真实结果。',
+            'description': '在 Home2 识别已配置的放置参照物，把夹持物带到画面中参照物左侧 10 cm 后松手。',
             'parameters': {'type': 'object', 'properties': {}, 'required': []},
         },
     },
@@ -203,7 +203,7 @@ TOOL_SCHEMAS = [
         'type': 'function',
         'function': {
             'name': 'arm_open',
-            'description': '张开机械手, 松开抓着的物体(原地放下)。用于"放到这里/松手"这类不需要示教放置位的场景。',
+            'description': '张开机械手，原地松开夹持物。用于“放到这里”或“松手”。',
             'parameters': {'type': 'object', 'properties': {}, 'required': []},
         },
     },
@@ -1056,7 +1056,7 @@ class ToolExecutor:
                                   1.0 - 2.0 * (qy * qy + qz * qz))
         action = '' if pure_nav else waypoint.action
         goal.action = action
-        if action in ('grasp', 'polish'):
+        if action in ('grasp', 'place', 'polish'):
             self._arm_stowed = None
             self._arm_confirmed_at = None
         goal.inspection_enabled = bool(waypoint.capture and not pure_nav
