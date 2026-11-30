@@ -1,9 +1,12 @@
+#include <array>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
 #include <thread>
 #include <chrono>
+#include <vector>
 #include "rclcpp/rclcpp.hpp"
 #include "serial/serial.h"
 #include "service_interfaces/srv/set_id.h"
@@ -691,113 +694,92 @@ private:
             RCLCPP_INFO(this->get_logger(), "收到一个非法请求,%s", request->status.c_str());
         }
     }
+    std::vector<uint8_t> read_feedback(int gripper_id, uint8_t command, size_t min_payload_size)
+    {
+        if (gripper_id < 1 || gripper_id > 254)
+            return {};
+        const auto id = static_cast<uint8_t>(gripper_id);
+        const std::array<uint8_t, 6> request{
+            0xEB, 0x90, id, 0x01, command, static_cast<uint8_t>(id + 1 + command)};
+
+        try
+        {
+            // Discard unread bytes from earlier transactions before the new query.
+            ros_ser.flushInput();
+            if (ros_ser.write(request.data(), request.size()) != request.size())
+                return {};
+
+            std::array<uint8_t, 5> header{};
+            if (ros_ser.read(header.data(), header.size()) != header.size() ||
+                header[0] != 0xEE || header[1] != 0x16 || header[2] != id ||
+                header[3] < min_payload_size + 1 || header[4] != command)
+                return {};
+
+            // The length byte counts the command and payload. After the header,
+            // the same number of bytes remains for the payload and checksum.
+            std::vector<uint8_t> payload(header[3]);
+            if (ros_ser.read(payload.data(), payload.size()) != payload.size())
+                return {};
+
+            const auto received_checksum = payload.back();
+            payload.pop_back();
+            uint8_t checksum = header[2] + header[3] + header[4];
+            for (const auto byte : payload)
+                checksum += byte;
+            if (checksum == received_checksum)
+                return payload;
+        }
+        catch (const std::exception &error)
+        {
+            RCLCPP_WARN(this->get_logger(), "读取二指夹爪反馈失败: %s", error.what());
+        }
+        return {};
+    }
+
     //读取夹爪当前开口度
     void getcopen_callback(const service_interfaces::srv::Getcopen::Request::SharedPtr request,
-                               const service_interfaces::srv::Getcopen::Response::SharedPtr response)
+                           const service_interfaces::srv::Getcopen::Response::SharedPtr response)
     {
-        u_int8_t check_sum = 0;
-        rclcpp::WallRate loop_rate(10.0);
-        // 首先判断指令类型
-        if(request->status == "get_copen")
-        {
-            // 打印请求
-            RCLCPP_INFO(this->get_logger(), "收到一个来自%s的指令", request->status.c_str());
-            // 传递数据到数组
-            send_buffer[0] = 0xEB;
-            send_buffer[1] = 0x90;
-            send_buffer[2] = request->gripper_id;
-            send_buffer[3] = 0x01;
-            send_buffer[4] = 0xD9;
-
-            int len = send_buffer[3]+5;
-            for(int i = 2;i < len - 1;i++)
-            {
-                check_sum += send_buffer[i];
-            }
-            send_buffer[5] = check_sum;
-            ros_ser.write(send_buffer,6);
-            loop_rate.sleep();    //等待100ms接收数据
-            int count = ros_ser.available(); // count读取到缓存区数据的字节数，不等于0说明缓存里面有数据可以读取
-            if (count != 0)  //等待接收数据
-            {   
-                std::vector<unsigned char> recv_buffer(count);//开辟数据缓冲区，串口read读出的内容是无符号char类型
-                count = ros_ser.read(&recv_buffer[0], count); // 读出缓存区缓存的数据，返回值为读到的数据字节数
-                if(recv_buffer[4] == 0xD9)
-                {
-                    int temp = recv_buffer[5] + ((recv_buffer[6]<<8) & 0xFF00);
-                    if(temp > 1000 && temp < 2000)
-                    {
-                       temp = 1000;
-                    }
-                    if(temp > 30000)
-                    {
-                       temp = 0;
-                    }
-                    response->copen = (float)(temp);
-                    
-                    RCLCPP_INFO(this->get_logger(), "夹爪当前开口度为:%d", 
-                    response->copen);
-                }
-                else
-                {
-                    printf("无法读取夹爪当前开口度\n");
-                } 
-            }
-        }
-        else
+        if (request->status != "get_copen")
         {
             RCLCPP_INFO(this->get_logger(), "收到一个非法请求,%s", request->status.c_str());
+            return;
         }
+        const auto payload = read_feedback(request->gripper_id, 0xD9, 2);
+        if (payload.empty())
+        {
+            RCLCPP_WARN(this->get_logger(), "未收到有效的二指夹爪开口度反馈");
+            return;
+        }
+        int aperture = payload[0] | (payload[1] << 8);
+        if (aperture > 1000 && aperture < 2000)
+            aperture = 1000;
+        if (aperture > 30000)
+            aperture = 0;
+        response->copen = static_cast<float>(aperture);
+        RCLCPP_INFO(this->get_logger(), "夹爪当前开口度为:%d", aperture);
     }
+
     //读取夹爪运行状态
     void getstatus_callback(const service_interfaces::srv::Getstatus::Request::SharedPtr request,
-                               const service_interfaces::srv::Getstatus::Response::SharedPtr response)
+                            const service_interfaces::srv::Getstatus::Response::SharedPtr response)
     {
-        u_int8_t check_sum = 0;
-        rclcpp::WallRate loop_rate(10.0);
-        // 首先判断指令类型
-        if(request->status == "get_status")
-        {
-            // 打印请求
-            RCLCPP_INFO(this->get_logger(), "收到一个来自%s的指令", request->status.c_str());
-            // 传递数据到数组
-            send_buffer[0] = 0xEB;
-            send_buffer[1] = 0x90;
-            send_buffer[2] = request->gripper_id;
-            send_buffer[3] = 0x01;
-            send_buffer[4] = 0x41;
-
-            int len = send_buffer[3]+5;
-            for(int i = 2;i < len - 1;i++)
-            {
-                check_sum += send_buffer[i];
-            }
-            send_buffer[5] = check_sum;
-            ros_ser.write(send_buffer,6);
-            loop_rate.sleep();    //等待100ms接收数据
-            int count = ros_ser.available(); // count读取到缓存区数据的字节数，不等于0说明缓存里面有数据可以读取
-            if (count != 0)  //等待接收数据
-            {   
-                std::vector<unsigned char> recv_buffer(count);//开辟数据缓冲区，串口read读出的内容是无符号char类型
-                count = ros_ser.read(&recv_buffer[0], count); // 读出缓存区缓存的数据，返回值为读到的数据字节数
-                if(recv_buffer[4] == 0x41)
-                {
-                    response->status = (recv_buffer[5]);
-                    response->error = (recv_buffer[6]);
-                    response->temp = (recv_buffer[7]);
-                    RCLCPP_INFO(this->get_logger(), "夹爪当前状态码为:%d 故障码为:%d 温度为:%d", 
-                    response->status,response->error,response->temp);
-                }
-                else
-                {
-                    printf("无法读取夹爪当前状态\n");
-                } 
-            }
-        }
-        else
+        if (request->status != "get_status")
         {
             RCLCPP_INFO(this->get_logger(), "收到一个非法请求,%s", request->status.c_str());
+            return;
         }
+        const auto payload = read_feedback(request->gripper_id, 0x41, 3);
+        if (payload.empty())
+        {
+            RCLCPP_WARN(this->get_logger(), "未收到有效的二指夹爪运行状态反馈");
+            return;
+        }
+        response->status = payload[0];
+        response->error = payload[1];
+        response->temp = payload[2];
+        RCLCPP_INFO(this->get_logger(), "夹爪当前状态码为:%d 故障码为:%d 温度为:%d",
+                    response->status, response->error, response->temp);
     }
 };
 

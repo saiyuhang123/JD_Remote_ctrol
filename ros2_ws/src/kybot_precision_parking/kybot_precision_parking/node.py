@@ -9,12 +9,14 @@ from types import SimpleNamespace
 import rclpy
 from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped, Twist
 from nav_msgs.msg import Odometry, Path as PathMessage
+from patrol_interfaces.action import PrecisionPark
+from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 from rclpy.signals import SignalHandlerOptions
+from rclpy.task import Future
 from rclpy.time import Time
-from sensor_msgs.msg import LaserScan
 from std_msgs.msg import Bool
 from std_srvs.srv import Trigger
 from tf2_ros import Buffer, TransformException, TransformListener
@@ -30,7 +32,6 @@ DEFAULTS = {
     'braking_delay': 0.20, 'stop_margin': 0.02, 'lookahead': 0.32,
     'min_turning_radius': 0.80, 'max_start_distance': 3.50,
     'position_tolerance': 0.10, 'yaw_tolerance_deg': 5.0,
-    'scan_stop_distance': 0.50,
 }
 CONTROL_PERIOD = 0.05
 FEEDBACK_AGE = 0.6
@@ -38,6 +39,7 @@ ICP_AGE = 5.0
 SETTLE_TIME = 0.6
 STOPPED_LINEAR = 0.015
 STOPPED_ANGULAR = 0.03
+HANDOFF_TIMEOUT = 5.0
 
 
 class PrecisionParking(Node):
@@ -65,13 +67,19 @@ class PrecisionParking(Node):
 
         self.state = 'IDLE'
         self.detail = '等待记点或开始停车'
-        self.goal = self._load_goal()
+        self.saved_goal = self._load_goal()
+        self.goal = self.saved_goal
         self.path = None
-        self.odom = self.scan = self.localization = self.icp = None
+        self.odom = self.localization = self.icp = None
         self.still_since = None
         self.stop_since = None
         self.last_other_command = -math.inf
         self.estopped = True
+        self.patrol_locked = False
+        self.action_reserved = False
+        self.action_cancel = False
+        self.action_handle = None
+        self.action_done = None
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.command = self.create_publisher(Twist, '/cmd_vel_final', 1)
@@ -85,10 +93,8 @@ class PrecisionParking(Node):
         self.create_subscription(
             Odometry, '/map_to_odom', lambda msg: setattr(self, 'icp', msg), qos_profile_sensor_data,
         )
-        self.create_subscription(
-            LaserScan, '/scan', lambda msg: setattr(self, 'scan', msg), qos_profile_sensor_data,
-        )
         self.create_subscription(Bool, '/emergency_stop', self._on_estop, 10)
+        self.create_subscription(Bool, '/patrol/stop_lock', self._on_patrol_lock, 10)
         self.create_subscription(Twist, '/cmd_vel_teleop', self._on_teleop, 10)
         self.create_subscription(Twist, '/cmd_vel_auto', self._on_nav, 10)
         self.create_subscription(PoseWithCovarianceStamped, '/initialpose', self._on_initial_pose, 10)
@@ -96,6 +102,12 @@ class PrecisionParking(Node):
         self.create_service(Trigger, '~/start', self._start)
         self.create_service(Trigger, '~/cancel', self._cancel)
         self.create_service(Trigger, '~/status', self._status)
+        self.parking_server = ActionServer(
+            self, PrecisionPark, '~/park',
+            execute_callback=self._execute_parking,
+            goal_callback=self._accept_parking,
+            cancel_callback=self._cancel_parking,
+        )
         self.timer = self.create_timer(CONTROL_PERIOD, self._tick)
         self.get_logger().info(f'精准停车实验就绪。记点文件 {self.goal_file}')
 
@@ -116,7 +128,7 @@ class PrecisionParking(Node):
 
     @property
     def busy(self):
-        return self.state in ('RUNNING', 'BRAKING', 'STOP_UNCONFIRMED')
+        return self.state in ('WAITING', 'RUNNING', 'BRAKING', 'STOP_UNCONFIRMED')
 
     def _fresh(self, msg, max_age=FEEDBACK_AGE):
         if msg is None:
@@ -160,6 +172,11 @@ class PrecisionParking(Node):
         if self.estopped and self.busy:
             self._brake('FAILED', '急停已触发')
 
+    def _on_patrol_lock(self, msg):
+        self.patrol_locked = msg.data
+        if self.patrol_locked and self.busy and self.state != 'WAITING':
+            self._brake('FAILED', '巡航联锁已停车')
+
     def _on_teleop(self, _msg):
         self.last_other_command = time.monotonic()
         if self.busy:
@@ -168,7 +185,7 @@ class PrecisionParking(Node):
     def _on_nav(self, msg):
         if abs(msg.linear.x) > 1e-6 or abs(msg.angular.z) > 1e-6:
             self.last_other_command = time.monotonic()
-            if self.busy:
+            if self.busy and self.state != 'WAITING':
                 self._brake('FAILED', '检测到导航速度指令')
 
     def _on_initial_pose(self, _msg):
@@ -179,6 +196,8 @@ class PrecisionParking(Node):
     def _safe_pose(self):
         if self.estopped:
             raise ValueError('软件急停保持中')
+        if self.patrol_locked:
+            raise ValueError('巡航联锁保持中')
         if self.count_publishers(self.command.topic_name) > 1:
             raise ValueError('检测到多个精准停车速度发布者')
         if time.monotonic() - self.last_other_command < FEEDBACK_AGE:
@@ -188,25 +207,20 @@ class PrecisionParking(Node):
         twist = self.odom.twist.twist
         if not all(math.isfinite(v) for v in (twist.linear.x, twist.angular.z)):
             raise ValueError('底盘实际车速无效')
-        if not self._fresh(self.scan) or not self.scan.ranges:
-            raise ValueError('前向雷达 /scan 反馈缺失或已过期')
-        ranges = [
-            r for r in self.scan.ranges
-            if r == math.inf or self.scan.range_min <= r <= self.scan.range_max
-        ]
-        if not ranges:
-            raise ValueError('前向雷达没有有效测距')
-        if min(ranges) < self.config.scan_stop_distance:
-            raise ValueError('前向雷达检测到近距离障碍')
         return self._pose()
 
     def _set_state(self, state, detail):
         self.state, self.detail = state, detail
         self.get_logger().info(f'{state}　{detail}')
+        if self.action_handle is not None:
+            self.action_handle.publish_feedback(PrecisionPark.Feedback(state=state, message=detail))
+        if self.action_done is not None and state in ('SUCCEEDED', 'FAILED', 'CANCELED'):
+            if not self.action_done.done():
+                self.action_done.set_result(PrecisionPark.Result(success=state == 'SUCCEEDED', message=detail))
 
     def _save_goal(self, _request, response):
         try:
-            if self.busy or not self._stopped():
+            if self.busy or self.action_reserved or not self._stopped():
                 raise ValueError('车停稳后再保存目标')
             pose = self._pose()
             self.goal_file.parent.mkdir(parents=True, exist_ok=True)
@@ -218,7 +232,7 @@ class PrecisionParking(Node):
                     name.replace(self.goal_file)
                 finally:
                     name.unlink(missing_ok=True)
-            self.goal = pose
+            self.saved_goal = self.goal = pose
             self.path = None
             self._publish_path()
         except (OSError, ValueError, TransformException) as error:
@@ -231,36 +245,75 @@ class PrecisionParking(Node):
 
     def _start(self, _request, response):
         try:
-            if self.busy:
+            if self.busy or self.action_reserved:
                 raise ValueError('已有停车或停稳确认在进行')
-            if self.goal is None:
+            if self.saved_goal is None:
                 raise ValueError('先调用 save_goal 记停车点')
-            if not self.command.get_subscription_count():
-                raise ValueError('等待 /cmd_vel_final 接通速度仲裁')
-            if not self._stopped():
-                raise ValueError('等底盘停稳后再开始实验')
-            pose = self._safe_pose()
-            if self._at_goal(pose):
-                self._set_state('SUCCEEDED', f'车已在目标容差内并停稳。{self._error_text(pose)}')
-            else:
-                p = self.config
-                self.path = plan_path(
-                    pose, self.goal, p.min_turning_radius, p.max_start_distance,
-                )
-                self._publish_path()
-                now = time.monotonic()
-                slow_length = min(p.slowdown_distance, self.path.length)
-                drive_time = (self.path.length - slow_length) / p.max_speed + slow_length / p.crawl_speed
-                self.run_deadline = now + max(40.0, 1.25 * drive_time + 5.0)
-                self.last_tick = self.progress_at = now
-                self.previous_pose = pose
-                self.progress = self.progress_mark = self.commanded_speed = 0.0
-                self._set_state('RUNNING', f'开始跟踪 {self.path.length:.2f} m 单向路径')
+            self._begin_parking(self.saved_goal)
         except (ValueError, TransformException) as error:
             response.message = str(error)
             return response
         response.success, response.message = True, self.detail
         return response
+
+    def _begin_parking(self, goal):
+        if not self.command.get_subscription_count():
+            raise ValueError('等待 /cmd_vel_final 接通速度仲裁')
+        if not self._stopped():
+            raise ValueError('等底盘停稳后再开始停车')
+        pose = self._safe_pose()
+        self.goal = goal
+        if self._at_goal(pose):
+            self._set_state('SUCCEEDED', f'车已在目标容差内并停稳。{self._error_text(pose)}')
+            return
+        p = self.config
+        self.path = plan_path(pose, goal, p.min_turning_radius, p.max_start_distance)
+        self._publish_path()
+        now = time.monotonic()
+        slow_length = min(p.slowdown_distance, self.path.length)
+        drive_time = (self.path.length - slow_length) / p.max_speed + slow_length / p.crawl_speed
+        self.run_deadline = now + max(40.0, 1.25 * drive_time + 5.0)
+        self.last_tick = self.progress_at = now
+        self.previous_pose = pose
+        self.progress = self.progress_mark = self.commanded_speed = 0.0
+        self._set_state('RUNNING', f'开始跟踪 {self.path.length:.2f} m 单向路径')
+
+    def _accept_parking(self, request):
+        if self.busy or self.action_reserved or request.pose.header.frame_id != 'map':
+            return GoalResponse.REJECT
+        p, q = request.pose.pose.position, request.pose.pose.orientation
+        norm = math.hypot(q.x, q.y, q.z, q.w)
+        if not all(math.isfinite(v) for v in (p.x, p.y, norm)) or abs(norm - 1.0) > 0.01:
+            return GoalResponse.REJECT
+        self.action_reserved = True
+        self.action_cancel = False
+        return GoalResponse.ACCEPT
+
+    def _cancel_parking(self, _handle):
+        self.action_cancel = True
+        return CancelResponse.ACCEPT
+
+    async def _execute_parking(self, handle):
+        p, q = handle.request.pose.pose.position, handle.request.pose.pose.orientation
+        yaw = math.atan2(2 * (q.w*q.z + q.x*q.y), 1 - 2 * (q.y*q.y + q.z*q.z))
+        self.goal = Pose(p.x, p.y, yaw)
+        self.action_handle = handle
+        self.action_done = Future()
+        self.handoff_deadline = time.monotonic() + HANDOFF_TIMEOUT
+        self._set_state('WAITING', '等待 Nav2 交接和底盘停稳')
+        try:
+            result = await self.action_done
+            if handle.is_cancel_requested:
+                handle.canceled()
+                result.success = False
+            elif result.success:
+                handle.succeed()
+            else:
+                handle.abort()
+            return result
+        finally:
+            self.action_handle = self.action_done = None
+            self.action_reserved = self.action_cancel = False
 
     def _cancel(self, _request, response):
         if self.busy:
@@ -301,7 +354,7 @@ class PrecisionParking(Node):
         return f'纵向 {x*100:+.1f} cm，横向 {y*100:+.1f} cm，朝向 {math.degrees(angle):+.1f}°'
 
     def _brake(self, outcome, reason):
-        if self.state == 'RUNNING':
+        if self.state in ('WAITING', 'RUNNING'):
             self.stop_since = time.monotonic()
             self.brake_outcome = outcome
             self._set_state('BRAKING', reason)
@@ -332,6 +385,12 @@ class PrecisionParking(Node):
     def _tick(self):
         if not self.busy:
             return
+        if self.action_cancel and (self.state in ('WAITING', 'RUNNING') or (
+                self.state == 'BRAKING' and self.brake_outcome == 'SUCCEEDED')):
+            self._brake('CANCELED', '巡检已取消精停')
+        if self.state == 'WAITING':
+            self._handoff()
+            return
         if self.state != 'RUNNING':
             self._finish_stop()
             return
@@ -339,6 +398,18 @@ class PrecisionParking(Node):
             self._track()
         except (ValueError, TransformException) as error:
             self._brake('FAILED', str(error))
+
+    def _handoff(self):
+        now = time.monotonic()
+        if not self.patrol_locked and self._stopped() and now - self.last_other_command >= FEEDBACK_AGE:
+            try:
+                self._begin_parking(self.goal)
+            except (ValueError, TransformException) as error:
+                self._set_state('FAILED', str(error))
+        elif now >= self.handoff_deadline:
+            reason = ('交接超时，巡航联锁仍保持停车' if self.patrol_locked
+                      else '交接超时，未确认 Nav2 停车')
+            self._brake('FAILED', reason)
 
     def _track(self):
         pose = self._safe_pose()

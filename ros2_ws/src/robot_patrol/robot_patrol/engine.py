@@ -324,8 +324,11 @@ class PatrolEngine:
                         if result != "SUCCEEDED":
                             self._record_attempt(loop_index, step_index, attempt_index, step,
                                                  result, None, started_at, result)
+                            detail = f"导航到点失败：{result}"
+                            if result.startswith("PARKING_"):
+                                detail = f"精准停车失败。{self.driver.last_error or result}"
                             return self._failed(completed_loops, completed_steps, result,
-                                                f"导航到点失败：{result}")
+                                                detail)
                         self._set_status(state=STATE_SETTLING, loop_index=loop_index,
                                          step_index=step_index,
                                          current_point_name=step.point_name)
@@ -347,9 +350,12 @@ class PatrolEngine:
                                                 "INTERRUPTED", "停稳等待被外部取消")
                         if settle[0] != "OK":
                             self._record_attempt(loop_index, step_index, attempt_index, step,
-                                                 settle[0], None, started_at, settle[0])
+                                                 settle[0], settle[1], started_at, settle[0])
+                            detail = "到点后未在超时内确认停稳"
+                            if settle[0] == "PARKING_OFF_POINT":
+                                detail = self.driver.last_error
                             return self._failed(completed_loops, completed_steps, settle[0],
-                                                "Nav2 到点后未在超时内确认停稳")
+                                                detail)
                         actual = settle[1]
                         self._record_attempt(loop_index, step_index, attempt_index, step,
                                              "SUCCEEDED", actual, started_at)

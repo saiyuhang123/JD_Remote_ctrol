@@ -1,5 +1,21 @@
 # KYBOT 独立精准停车实验
 
+## 巡检接入
+
+在结束独立定位和停车实验后，从项目根目录启动 Qt。
+
+```bash
+KYBOT_PRECISION_PARKING=true bash desktop_ui/scripts/run.sh
+```
+
+选「FAST-LIO 定位 / Nav2 导航」，勾选「路线巡航联锁」，启动并初始化定位。点位管理保存最终车位及车头朝向。路线巡航和一键到点的拍照、抓取、放置和打磨点，先由 Nav2 到终点后方 1.5 m 的预停靠位，朝向与终点一致。选择「仅到达」时，Nav2 直接前往记录的位姿。
+
+开启精停的 FAST-LIO 巡航会话使用 Nav2 粗到点容差 15 cm、15°。粗导航完成后，停车节点等待实测停稳和 Nav2 速度指令退出，再以当前 TF 生成前向停车路径。精停达到 10 cm、5° 且确认停稳后才执行点位动作。精停拒绝、超差或中断会报告该站失败。预停靠位至最终车位需有可供单向进站的空间。
+
+命令行启动 FAST-LIO 导航时使用 `enable_patrol:=true enable_precision_parking:=true`，可通过 `precision_parking_approach_distance` 修改预停靠距离。巡检把本次点位直接作为 `/precision_parking/park` Action 的目标，独立实验的记点文件仍用于下面的手动入口。
+
+## 独立试验
+
 在已启动的 `kybot_fastlio_localization_chassis.launch.py` 上运行。RViz 使用 **2D Pose Estimate** 完成初始定位。停车节点以 `map → base_link` 为位姿来源，以 YHS `/odom` 确认实测车速，通过 `/cmd_vel_final` 使用现有底盘控制桥、速度仲裁和急停。
 
 ## 启动
@@ -13,7 +29,7 @@ bash scripts/ros2_local.sh run kybot_precision_parking precision_parking
 
 默认地图为 `maps/fastlio/map.pcd`。如果定位 launch 指定了其他 PCD，停车节点启动时也加上 `--ros-args -p pcd_map:=/绝对路径/地图.pcd`。单个目标位姿保存在 `~/.ros/kybot_precision_parking/goal.json`，按 PCD 路径和文件版本绑定。
 
-节点启动后等待显式开始。软件急停由操作者解除。实验区域应净空，前向 `/scan` 覆盖范围内的近障碍会中止停车。
+节点启动后等待显式开始。软件急停由操作者解除。实验区域应净空。
 
 ```bash
 bash scripts/ros2_local.sh topic pub --once /emergency_stop std_msgs/msg/Bool '{data: false}'

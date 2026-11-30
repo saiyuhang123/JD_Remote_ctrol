@@ -183,9 +183,10 @@ class MotionReliabilityTests(unittest.TestCase):
         gripper.get_aperture = lambda **_kw: None
         self.assertIs(gripper.wait_opened(), False)
         gripper._close_confirmed = True
+        gripper.get_status = lambda **_kw: None
         self.assertIs(gripper.is_grasping(), False)
-        readings = iter([50.0, None])
-        gripper.get_aperture = lambda **_kw: next(readings)
+        readings = iter([(4, 0, 25), None])
+        gripper.get_status = lambda **_kw: next(readings)
         self.assertIs(gripper.is_grasping(), False)
         gripper._ensure_clients = lambda: True
         gripper._rc_call = lambda *_args: SimpleNamespace()
@@ -208,9 +209,54 @@ class MotionReliabilityTests(unittest.TestCase):
         gripper._rc_call = delayed
         self.assertIsNone(gripper.get_aperture())
         gripper._rc_call = lambda *_args: SimpleNamespace(copen=500.0)
+        self.assertEqual(gripper.get_aperture(), 500.0)
+        gripper._Getstatus = SimpleNamespace(Request=SimpleNamespace)
+        gripper._rc_call = lambda *_args: SimpleNamespace(status=0, error=0, temp=0)
+        self.assertIsNone(gripper.get_status())
+
+        def delayed_status(*_args):
+            self.clock.sleep(2.0)
+            return SimpleNamespace(status=6, error=0, temp=25)
+
+        gripper._rc_call = delayed_status
+        self.assertIsNone(gripper.get_status())
+        gripper._rc_call = lambda *_args: SimpleNamespace(status=6, error=0, temp=25)
         self.assertIs(gripper.wait_closed(), True)
         gripper._close_confirmed = True
         self.assertIs(gripper.is_grasping(), True)
+
+    def test_two_finger_force_stop_confirms_grasp_at_large_opening(self):
+        cls, node = self.gripper('two_finger.py', 'TwoFingerGripper')
+        gripper = cls(node)
+        gripper.get_aperture = lambda **_kw: 950.0
+        readings = iter([(4, 0, 25), (6, 0, 25), None, (6, 0, 25), (6, 0, 25)])
+        gripper.get_status = lambda **_kw: next(readings)
+        self.assertTrue(gripper.wait_closed())
+        self.assertIsNone(next(readings, None))
+        gripper._close_confirmed = True
+        gripper.get_status = lambda **_kw: (6, 0, 25)
+        self.assertTrue(gripper.is_grasping())
+
+    def test_two_finger_empty_closed_and_fault_are_distinct(self):
+        cls, node = self.gripper('two_finger.py', 'TwoFingerGripper')
+        gripper = cls(node)
+        gripper.get_status = lambda **_kw: (2, 0, 25)
+        self.assertTrue(gripper.wait_closed())
+        gripper._close_confirmed = True
+        self.assertFalse(gripper.is_grasping())
+        self.assertIn('最小开口', gripper.last_error)
+
+        gripper.get_status = lambda **_kw: (6, 4, 25)
+        self.assertFalse(gripper.wait_closed())
+        self.assertFalse(gripper.is_grasping())
+        self.assertIn('0x04', gripper.last_error)
+
+    def test_two_finger_closing_state_does_not_confirm_before_timeout(self):
+        cls, node = self.gripper('two_finger.py', 'TwoFingerGripper')
+        gripper = cls(node)
+        gripper.get_status = lambda **_kw: (4, 0, 25)
+        self.assertFalse(gripper.wait_closed(timeout=0.5))
+        self.assertIn('状态码 4', gripper.last_error)
 
     def test_two_finger_both_close_commands_and_feedback_required(self):
         cls, node = self.gripper('two_finger.py', 'TwoFingerGripper')

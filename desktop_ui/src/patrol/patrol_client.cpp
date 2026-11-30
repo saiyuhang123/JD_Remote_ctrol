@@ -4,13 +4,16 @@
 #include <QDateTime>
 #include <QJsonDocument>
 #include <QHash>
+#include <QSet>
 #include <QTimer>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <type_traits>
+#include <utility>
 
 #ifdef DESKTOP_HAS_PATROL_INTERFACES
 #include <rclcpp/rclcpp.hpp>
@@ -210,6 +213,9 @@ struct PatrolClient::Impl {
   bool cancelReturnWhilePending = false;
   bool pointPending = false;
   bool cancelPointWhilePending = false;
+  QString backendInstanceId;
+  QSet<QString> retiredBackendInstances;
+  quint64 taskGeneration = 0;
   mutable std::mutex mutex;
   QVector<PatrolMapInfo> mapsData;
   QString activeMapId;
@@ -249,9 +255,7 @@ struct PatrolClient::Impl {
     auto qos = rclcpp::QoS(1).reliable().transient_local();
     statusSubscription = node->create_subscription<patrol_interfaces::msg::PatrolStatus>(
         "/patrol/status", qos, [this](patrol_interfaces::msg::PatrolStatus::ConstSharedPtr message) {
-          PatrolStatusInfo info;
-          { std::lock_guard<std::mutex> lock(mutex); statusData = statusInfo(*message); info = statusData; }
-          emit owner->statusChanged();
+          updatePatrolStatus(*message);
         });
     operatorHeartbeat =
         node->create_publisher<patrol_interfaces::msg::OperatorHeartbeat>(
@@ -280,6 +284,93 @@ struct PatrolClient::Impl {
     executor.cancel();
     if (thread.joinable()) thread.join();
     executor.remove_node(node);
+  }
+
+  void updatePatrolStatus(const patrol_interfaces::msg::PatrolStatus &message) {
+    const auto info = statusInfo(message);
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (retiredBackendInstances.contains(info.instanceId)) return;
+      if (!info.instanceId.isEmpty() && info.instanceId != backendInstanceId) {
+        if (!backendInstanceId.isEmpty()) {
+          // An action server that has exited cannot deliver its old results.
+          retiredBackendInstances.insert(backendInstanceId);
+          ++taskGeneration;
+          currentGoal.reset();
+          currentReturnGoal.reset();
+          currentPointGoal.reset();
+          goalPending = returnPending = pointPending = false;
+          cancelRequestedWhilePending = cancelReturnWhilePending = cancelPointWhilePending = false;
+        }
+        backendInstanceId = info.instanceId;
+      }
+      statusData = info;
+    }
+    emit owner->statusChanged();
+  }
+
+  void updateTaskFeedback(quint64 generation, const patrol_interfaces::msg::PatrolStatus &message) {
+    const auto info = statusInfo(message);
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (generation != taskGeneration) return;
+      if (!info.instanceId.isEmpty()) {
+        if (backendInstanceId.isEmpty()) backendInstanceId = info.instanceId;
+        if (info.instanceId != backendInstanceId) return;
+      }
+      statusData = info;
+    }
+    emit owner->statusChanged();
+  }
+
+  template<class Client, class Handle>
+  std::optional<bool> trackGoalResponse(quint64 generation, const std::shared_ptr<Client> &client,
+                                        const Handle &handle, Handle &current, bool &pending,
+                                        bool &cancelWhilePending) {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (generation == taskGeneration) {
+        pending = false;
+        current = handle;
+        return std::exchange(cancelWhilePending, false);
+      }
+    }
+    // Cancel a late acceptance by UUID without attaching it to the new session.
+    if (handle) {
+      try {
+        client->async_cancel_goal(handle);
+      } catch (const std::exception &error) {
+        RCLCPP_WARN(node->get_logger(), "Could not cancel a retired patrol goal: %s", error.what());
+      }
+    }
+    return std::nullopt;
+  }
+
+  template<class Handle>
+  bool finishTask(quint64 generation, Handle &current) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (generation != taskGeneration) return false;
+    current.reset();
+    return true;
+  }
+
+  template<class Send>
+  void sendTask(quint64 generation, bool &pending, Send send) {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (generation != taskGeneration) return;
+    }
+    try {
+      send();
+    } catch (const std::exception &error) {
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (generation != taskGeneration) return;
+        pending = false;
+      }
+      emit owner->errorOccurred(QString::fromUtf8(error.what()));
+    }
+    emit owner->statusChanged();
   }
 
   void error(const QString &message) { emit owner->errorOccurred(message); }
@@ -974,27 +1065,24 @@ void PatrolClient::returnHome(const QString &mapId, quint64 mapRevision) {
   goal.owner_session_id = impl_->ownerSessionId.toStdString();
   goal.map_id = mapId.toStdString();
   goal.map_revision = mapRevision;
+  quint64 generation;
   {
     std::lock_guard<std::mutex> lock(impl_->mutex);
+    generation = impl_->taskGeneration;
     impl_->returnPending = true;
     impl_->cancelReturnWhilePending = false;
     if (impl_->pointPending) impl_->cancelPointWhilePending = true;
     if (impl_->goalPending) impl_->cancelRequestedWhilePending = true;
   }
   rclcpp_action::Client<patrol_interfaces::action::ReturnHome>::SendGoalOptions options;
-  options.goal_response_callback =
-      [this](rclcpp_action::ClientGoalHandle<patrol_interfaces::action::ReturnHome>::SharedPtr handle) {
-    bool cancelRequested = false;
-    {
-      std::lock_guard<std::mutex> lock(impl_->mutex);
-      impl_->returnPending = false;
-      if (handle) impl_->currentReturnGoal = handle;
-      cancelRequested = impl_->cancelReturnWhilePending;
-      impl_->cancelReturnWhilePending = false;
-    }
+  options.goal_response_callback = [this, generation](auto handle) {
+    const auto cancelRequested = impl_->trackGoalResponse(
+        generation, impl_->returnHome, handle, impl_->currentReturnGoal,
+        impl_->returnPending, impl_->cancelReturnWhilePending);
+    if (!cancelRequested.has_value()) return;
     emit statusChanged();
     if (!handle) { emit errorOccurred(QStringLiteral("返航目标被拒绝")); return; }
-    if (cancelRequested) {
+    if (*cancelRequested) {
       impl_->returnHome->async_cancel_goal(handle);
       emit operationFinished(QStringLiteral("取消返航"), true,
                              QStringLiteral("返航目标接受后已立即取消"));
@@ -1003,29 +1091,20 @@ void PatrolClient::returnHome(const QString &mapId, quint64 mapRevision) {
                              QStringLiteral("返航目标已接受"));
     }
   };
-  options.feedback_callback =
-      [this](rclcpp_action::ClientGoalHandle<patrol_interfaces::action::ReturnHome>::SharedPtr,
-             const std::shared_ptr<const patrol_interfaces::action::ReturnHome::Feedback> feedback) {
-    { std::lock_guard<std::mutex> lock(impl_->mutex); impl_->statusData = statusInfo(feedback->status); }
-    emit statusChanged();
+  options.feedback_callback = [this, generation](auto, auto feedback) {
+    impl_->updateTaskFeedback(generation, feedback->status);
   };
-  options.result_callback =
-      [this](const rclcpp_action::ClientGoalHandle<patrol_interfaces::action::ReturnHome>::WrappedResult &result) {
-    { std::lock_guard<std::mutex> lock(impl_->mutex); impl_->currentReturnGoal.reset(); }
+  options.result_callback = [this, generation](const auto &result) {
+    if (!impl_->finishTask(generation, impl_->currentReturnGoal)) return;
     QString message = QStringLiteral("返航 Action 结束");
     if (result.result) message = QString::fromStdString(result.result->message);
     emit statusChanged();
     emit operationFinished(QStringLiteral("返航任务"),
                            result.code == rclcpp_action::ResultCode::SUCCEEDED, message);
   };
-  try {
+  impl_->sendTask(generation, impl_->returnPending, [&] {
     impl_->returnHome->async_send_goal(goal, options);
-    emit statusChanged();
-  } catch (const std::exception &error) {
-    { std::lock_guard<std::mutex> lock(impl_->mutex); impl_->returnPending = false; }
-    emit statusChanged();
-    emit errorOccurred(QString::fromUtf8(error.what()));
-  }
+  });
 #else
   Q_UNUSED(mapId); Q_UNUSED(mapRevision);
   PATROL_UNAVAILABLE(QStringLiteral("一键返回"));
@@ -1101,48 +1180,40 @@ void PatrolClient::inspectPoint(const QString &mapId, quint64 mapRevision,
   goal.ptz_preset = static_cast<uint16_t>(std::clamp(ptzPreset, 0, 255));
   goal.recognition_prompt = recognitionPrompt.toStdString();
   goal.action = action.toStdString();
+  quint64 generation;
   {
     std::lock_guard<std::mutex> lock(impl_->mutex);
+    generation = impl_->taskGeneration;
     impl_->pointPending = true;
     impl_->cancelPointWhilePending = false;
   }
   rclcpp_action::Client<patrol_interfaces::action::InspectPoint>::SendGoalOptions options;
-  options.goal_response_callback = [this](auto handle) {
-    bool cancelRequested;
-    {
-      std::lock_guard<std::mutex> lock(impl_->mutex);
-      impl_->pointPending = false;
-      impl_->currentPointGoal = handle;
-      cancelRequested = impl_->cancelPointWhilePending;
-      impl_->cancelPointWhilePending = false;
-    }
+  options.goal_response_callback = [this, generation](auto handle) {
+    const auto cancelRequested = impl_->trackGoalResponse(
+        generation, impl_->inspectPoint, handle, impl_->currentPointGoal,
+        impl_->pointPending, impl_->cancelPointWhilePending);
+    if (!cancelRequested.has_value()) return;
     emit statusChanged();
     if (!handle) { emit errorOccurred(QStringLiteral("到点巡检目标被拒绝，请检查后台和当前任务")); return; }
-    if (cancelRequested) impl_->inspectPoint->async_cancel_goal(handle);
+    if (*cancelRequested) impl_->inspectPoint->async_cancel_goal(handle);
     emit operationFinished(QStringLiteral("一键到达"), true,
-                           cancelRequested ? QStringLiteral("目标受理后已立即取消")
-                                           : QStringLiteral("目标已受理，正在前往巡检点"));
+                           *cancelRequested ? QStringLiteral("目标受理后已立即取消")
+                                            : QStringLiteral("目标已受理，正在前往巡检点"));
   };
-  options.feedback_callback = [this](auto, const std::shared_ptr<const patrol_interfaces::action::InspectPoint::Feedback> feedback) {
-    { std::lock_guard<std::mutex> lock(impl_->mutex); impl_->statusData = statusInfo(feedback->status); }
-    emit statusChanged();
+  options.feedback_callback = [this, generation](auto, auto feedback) {
+    impl_->updateTaskFeedback(generation, feedback->status);
   };
-  options.result_callback = [this](const rclcpp_action::ClientGoalHandle<patrol_interfaces::action::InspectPoint>::WrappedResult &result) {
-    { std::lock_guard<std::mutex> lock(impl_->mutex); impl_->currentPointGoal.reset(); }
+  options.result_callback = [this, generation](const auto &result) {
+    if (!impl_->finishTask(generation, impl_->currentPointGoal)) return;
     emit statusChanged();
     emit operationFinished(QStringLiteral("到点巡检任务"),
                            result.code == rclcpp_action::ResultCode::SUCCEEDED && result.result && result.result->success,
                            result.result ? QString::fromStdString(result.result->message) : QStringLiteral("到点巡检任务已结束"));
     QMetaObject::invokeMethod(this, [this] { refreshRuns(); refreshInspectionResults(); }, Qt::QueuedConnection);
   };
-  try {
+  impl_->sendTask(generation, impl_->pointPending, [&] {
     impl_->inspectPoint->async_send_goal(goal, options);
-    emit statusChanged();
-  } catch (const std::exception &error) {
-    { std::lock_guard<std::mutex> lock(impl_->mutex); impl_->pointPending = false; }
-    emit statusChanged();
-    emit errorOccurred(QString::fromUtf8(error.what()));
-  }
+  });
 #else
   Q_UNUSED(mapId); Q_UNUSED(mapRevision); Q_UNUSED(pointId); Q_UNUSED(pointRevision);
   Q_UNUSED(x); Q_UNUSED(y); Q_UNUSED(yaw); Q_UNUSED(inspectionEnabled); Q_UNUSED(ptzPreset); Q_UNUSED(recognitionPrompt);
@@ -1180,23 +1251,22 @@ void PatrolClient::runRoute(const QString &routeId, const QString &mapId,
   goal.route_revision = routeRevision; goal.map_revision = mapRevision;
   goal.loop_count = loopCount;
   goal.plan_digest = planDigest.toStdString();
+  quint64 generation;
   {
     std::lock_guard<std::mutex> lock(impl_->mutex);
+    generation = impl_->taskGeneration;
     impl_->goalPending = true;
     impl_->cancelRequestedWhilePending = false;
   }
   rclcpp_action::Client<patrol_interfaces::action::RunRoute>::SendGoalOptions options;
-  options.goal_response_callback = [this](rclcpp_action::ClientGoalHandle<patrol_interfaces::action::RunRoute>::SharedPtr handle) {
-    bool cancelRequested = false;
-    {
-      std::lock_guard<std::mutex> lock(impl_->mutex);
-      impl_->goalPending = false;
-      if (handle) impl_->currentGoal = handle;
-      cancelRequested = impl_->cancelRequestedWhilePending;
-      impl_->cancelRequestedWhilePending = false;
-    }
+  options.goal_response_callback = [this, generation](auto handle) {
+    const auto cancelRequested = impl_->trackGoalResponse(
+        generation, impl_->runRoute, handle, impl_->currentGoal,
+        impl_->goalPending, impl_->cancelRequestedWhilePending);
+    if (!cancelRequested.has_value()) return;
+    emit statusChanged();
     if (!handle) { emit errorOccurred(QStringLiteral("巡航目标被拒绝")); return; }
-    if (cancelRequested) {
+    if (*cancelRequested) {
       impl_->runRoute->async_cancel_goal(handle);
       emit operationFinished(QStringLiteral("取消巡航"), true,
                              QStringLiteral("目标接受后已按待处理取消意图立即取消"));
@@ -1205,18 +1275,19 @@ void PatrolClient::runRoute(const QString &routeId, const QString &mapId,
                              QStringLiteral("巡航目标已接受"));
     }
   };
-  options.feedback_callback = [this](rclcpp_action::ClientGoalHandle<patrol_interfaces::action::RunRoute>::SharedPtr,
-                                     const std::shared_ptr<const patrol_interfaces::action::RunRoute::Feedback> feedback) {
-    { std::lock_guard<std::mutex> lock(impl_->mutex); impl_->statusData = statusInfo(feedback->status); }
-    emit statusChanged();
+  options.feedback_callback = [this, generation](auto, auto feedback) {
+    impl_->updateTaskFeedback(generation, feedback->status);
   };
-  options.result_callback = [this](const rclcpp_action::ClientGoalHandle<patrol_interfaces::action::RunRoute>::WrappedResult &result) {
-    { std::lock_guard<std::mutex> lock(impl_->mutex); impl_->currentGoal.reset(); }
+  options.result_callback = [this, generation](const auto &result) {
+    if (!impl_->finishTask(generation, impl_->currentGoal)) return;
+    emit statusChanged();
     QString message = QStringLiteral("巡航 Action 结束");
     if (result.result) message = QString::fromStdString(result.result->message);
     emit operationFinished(QStringLiteral("巡航任务"), result.code == rclcpp_action::ResultCode::SUCCEEDED, message);
   };
-  impl_->runRoute->async_send_goal(goal, options);
+  impl_->sendTask(generation, impl_->goalPending, [&] {
+    impl_->runRoute->async_send_goal(goal, options);
+  });
 #else
   Q_UNUSED(routeId); Q_UNUSED(mapId); Q_UNUSED(routeRevision); Q_UNUSED(mapRevision); Q_UNUSED(loopCount); Q_UNUSED(planDigest);
   PATROL_UNAVAILABLE(QStringLiteral("启动巡航"));

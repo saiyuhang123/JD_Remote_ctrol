@@ -39,6 +39,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "action/RunRoute.action"
   "action/InspectPoint.action"
   "action/ReturnHome.action"
+  "action/PrecisionPark.action"
   DEPENDENCIES builtin_interfaces geometry_msgs std_msgs
 )
 

@@ -1239,8 +1239,10 @@ class YoloGrasp:
         if gripper.close() is not True:
             if joint_space:
                 self._suppress_auto_home = True
-            print("   !! 夹爪闭合失败")
-            return False, "夹爪闭合失败"
+            detail = getattr(gripper, 'last_error', '')
+            message = f"夹爪闭合失败（{detail}）" if detail else "夹爪闭合失败"
+            print(f"   !! {message}")
+            return False, message
         time.sleep(gripper.close_delay)
         grip_confirmed = (not self.workflow.require_grasp_confirmation
                           or gripper.is_grasping() is True)

@@ -8,6 +8,7 @@
 #include <QPlainTextEdit>
 #include <QDoubleSpinBox>
 #include <QPushButton>
+#include <QSignalSpy>
 #include <QStringList>
 #include <QTableWidget>
 #include <QTabWidget>
@@ -98,6 +99,121 @@ private slots:
     QVERIFY2(cancelDelivered, "pre-accept cancel intent was not honored");
     QVERIFY(started);
     QVERIFY(finished);
+  }
+
+  void backendRestartReleasesOldTaskAndIgnoresItsCallbacks() {
+    using RunRoute = patrol_interfaces::action::RunRoute;
+    using GoalHandle = rclcpp_action::ServerGoalHandle<RunRoute>;
+    auto node = std::make_shared<rclcpp::Node>("patrol_backend_restart_fixture");
+    std::vector<std::shared_ptr<GoalHandle>> goals;
+    auto server = rclcpp_action::create_server<RunRoute>(
+        node, "/patrol/run_route",
+        [](const rclcpp_action::GoalUUID &, std::shared_ptr<const RunRoute::Goal>) {
+          return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+        },
+        [](const std::shared_ptr<GoalHandle>) { return rclcpp_action::CancelResponse::ACCEPT; },
+        [&](const std::shared_ptr<GoalHandle> goal) { goals.push_back(goal); });
+    auto status = node->create_publisher<patrol_interfaces::msg::PatrolStatus>(
+        "/patrol/status", rclcpp::QoS(1).reliable().transient_local());
+    QTimer spin;
+    connect(&spin, &QTimer::timeout, this, [node] { rclcpp::spin_some(node); });
+    spin.start(10);
+    PatrolClient client;
+    QSignalSpy operations(&client, &PatrolClient::operationFinished);
+    QTRY_VERIFY_WITH_TIMEOUT(client.routeServerReady(), 3000);
+
+    patrol_interfaces::msg::PatrolStatus idle;
+    idle.instance_id = "original_patrol";
+    status->publish(idle);
+    QTRY_COMPARE_WITH_TIMEOUT(client.status().instanceId, QString("original_patrol"), 3000);
+
+    client.runRoute("route", "map", 1, 1, 1);
+    QTRY_COMPARE_WITH_TIMEOUT(static_cast<int>(goals.size()), 1, 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(operations.size(), 1, 3000);
+    QVERIFY(client.hasActiveOrPendingRun());
+
+    // Idle from the same server must not clear a goal awaiting its result.
+    idle.message = "original instance still running";
+    status->publish(idle);
+    QTRY_COMPARE(client.status().message, QString("original instance still running"));
+    QVERIFY(client.hasActiveOrPendingRun());
+
+    idle.instance_id = "replacement_patrol";
+    status->publish(idle);
+    QTRY_COMPARE_WITH_TIMEOUT(client.status().instanceId, QString("replacement_patrol"), 3000);
+    QVERIFY(!client.hasActiveOrPendingRun());
+
+    auto replacementRun = idle;
+    replacementRun.active = true;
+    replacementRun.run_id = "replacement_run";
+    status->publish(replacementRun);
+    QTRY_VERIFY(client.hasActiveOrPendingRun());
+    status->publish(idle);
+    QTRY_VERIFY(!client.hasActiveOrPendingRun());
+
+    client.runRoute("route", "map", 1, 1, 1);
+    QTRY_COMPARE_WITH_TIMEOUT(static_cast<int>(goals.size()), 2, 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(operations.size(), 2, 3000);
+
+    auto oldFeedback = std::make_shared<RunRoute::Feedback>();
+    oldFeedback->status.instance_id = "original_patrol";
+    oldFeedback->status.active = true;
+    goals[0]->publish_feedback(oldFeedback);
+    status->publish(oldFeedback->status);
+    goals[0]->abort(std::make_shared<RunRoute::Result>());
+    QTest::qWait(200);
+    QCOMPARE(client.status().instanceId, QString("replacement_patrol"));
+    QCOMPARE(operations.size(), 2);
+    QVERIFY(client.hasActiveOrPendingRun());
+
+    goals[1]->succeed(std::make_shared<RunRoute::Result>());
+    QTRY_COMPARE_WITH_TIMEOUT(operations.size(), 3, 3000);
+    QVERIFY(!client.hasActiveOrPendingRun());
+  }
+
+  void pendingTaskFromRestartedBackendIsCanceledIfAcceptedLate() {
+    using RunRoute = patrol_interfaces::action::RunRoute;
+    using GoalHandle = rclcpp_action::ServerGoalHandle<RunRoute>;
+    auto node = std::make_shared<rclcpp::Node>("patrol_late_acceptance_fixture");
+    int cancelCalls = 0;
+    std::shared_ptr<GoalHandle> acceptedGoal;
+    auto server = rclcpp_action::create_server<RunRoute>(
+        node, "/patrol/run_route",
+        [](const rclcpp_action::GoalUUID &, std::shared_ptr<const RunRoute::Goal>) {
+          return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
+        },
+        [&](const std::shared_ptr<GoalHandle>) {
+          ++cancelCalls;
+          return rclcpp_action::CancelResponse::ACCEPT;
+        },
+        [&](const std::shared_ptr<GoalHandle> goal) { acceptedGoal = goal; });
+    auto status = node->create_publisher<patrol_interfaces::msg::PatrolStatus>(
+        "/patrol/status", rclcpp::QoS(1).reliable().transient_local());
+    PatrolClient client;
+    QSignalSpy operations(&client, &PatrolClient::operationFinished);
+    QTRY_VERIFY_WITH_TIMEOUT(client.routeServerReady(), 3000);
+    patrol_interfaces::msg::PatrolStatus idle;
+    idle.instance_id = "patrol_before_pending_request";
+    status->publish(idle);
+    QTRY_COMPARE_WITH_TIMEOUT(client.status().instanceId, QString("patrol_before_pending_request"), 3000);
+
+    client.runRoute("route", "map", 1, 1, 1);
+    QVERIFY(client.hasActiveOrPendingRun());
+    idle.instance_id = "patrol_after_pending_request";
+    status->publish(idle);
+    QTRY_COMPARE_WITH_TIMEOUT(client.status().instanceId, QString("patrol_after_pending_request"), 3000);
+    QVERIFY(!client.hasActiveOrPendingRun());
+
+    // Service the old goal request only after the client saw the restart.
+    QTimer spin;
+    connect(&spin, &QTimer::timeout, this, [node] { rclcpp::spin_some(node); });
+    spin.start(10);
+    QTRY_COMPARE_WITH_TIMEOUT(cancelCalls, 1, 3000);
+    QVERIFY(acceptedGoal);
+    QVERIFY(acceptedGoal->is_canceling());
+    acceptedGoal->canceled(std::make_shared<RunRoute::Result>());
+    QVERIFY(!client.hasActiveOrPendingRun());
+    QVERIFY(operations.isEmpty());
   }
 
   void pausedRunUsesResumePermissionNotStartPermission() {

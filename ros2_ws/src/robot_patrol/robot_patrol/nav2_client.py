@@ -16,6 +16,11 @@ from tf2_ros import Buffer, TransformListener
 from rclpy.time import Time
 
 
+TERMINAL_GOAL_STATES = {
+    GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_CANCELED, GoalStatus.STATUS_ABORTED,
+}
+
+
 def yaw_to_quaternion(yaw: float):
     from geometry_msgs.msg import Quaternion
     return Quaternion(x=0.0, y=0.0, z=math.sin(yaw / 2.0), w=math.cos(yaw / 2.0))
@@ -93,13 +98,18 @@ class Nav2Driver:
             return self._current_handle is None and not self.stop_unconfirmed
 
     def _mark_unconfirmed(self, handle, result_future) -> None:
-        """Keep the goal handle until Nav2 reports a terminal state."""
+        """Keep the child goal until its server confirms a terminal state."""
         with self._handle_lock:
             self._current_handle = handle
             self.stop_unconfirmed = True
         self._notify_goal_changed()
 
-        def clear(_future):
+        def clear(future):
+            try:
+                if future.result().status not in TERMINAL_GOAL_STATES:
+                    return
+            except Exception:  # A transport error cannot confirm a stop.
+                return
             with self._handle_lock:
                 if self._current_handle is handle:
                     self._current_handle = None
@@ -180,6 +190,9 @@ class Nav2Driver:
 
         send_future = self.client.send_goal_async(goal, feedback_callback=feedback_callback,
                                                   **send_options)
+        return self._run_goal(send_future, flags, status_cb)
+
+    def _run_goal(self, send_future, flags, status_cb) -> str:
         goal_handle = self._wait_future(
             send_future, min(15.0, self.point_timeout), flags, status_cb,
             cancel_timeout=self.cancel_confirm_timeout)
@@ -224,6 +237,11 @@ class Nav2Driver:
                 self.last_error = "TIMEOUT"
                 return "TIMEOUT"
             status = int(result.status)
+            if status not in TERMINAL_GOAL_STATES:
+                unconfirmed = True
+                self._mark_unconfirmed(goal_handle, result_future)
+                self.last_error = "CANCEL_UNCONFIRMED"
+                return "CANCEL_UNCONFIRMED"
             if status == GoalStatus.STATUS_SUCCEEDED:
                 return "SUCCEEDED"
             if status == GoalStatus.STATUS_CANCELED:
@@ -232,7 +250,8 @@ class Nav2Driver:
                 if flags.pause_requested:
                     return "PAUSED"
                 return "CANCELED"
-            self.last_error = f"NAV_ABORTED({status})"
+            payload = getattr(result, "result", None)
+            self.last_error = getattr(payload, "message", "") or f"NAV_ABORTED({status})"
             return "ABORTED"
         finally:
             if not unconfirmed:
@@ -264,6 +283,7 @@ class Nav2Driver:
     def settle(self, step: Any, flags, status_cb: Callable[[dict[str, Any]], None]):
         deadline = time.monotonic() + self.settle_timeout
         stable_since = None
+        settle_linear, settle_angular = self._settle_speed_limits(step)
         while time.monotonic() < deadline:
             if flags.cancel_requested:
                 return ("CANCELED", None)
@@ -282,7 +302,7 @@ class Nav2Driver:
             pose = pose[:3]
             linear = abs(float(odom.twist.twist.linear.x))
             angular = abs(float(odom.twist.twist.angular.z))
-            if linear <= self.settle_linear and angular <= self.settle_angular:
+            if linear <= settle_linear and angular <= settle_angular:
                 if stable_since is None:
                     stable_since = time.monotonic()
                 elif time.monotonic() - stable_since >= self.settle_duration:
@@ -297,11 +317,21 @@ class Nav2Driver:
         settle = self.settle(step, flags, status_cb)
         if settle[0] != "OK":
             return settle[0]
-        x, y, yaw = settle[1]
-        distance = math.hypot(x - float(step.x), y - float(step.y))
-        yaw_error = math.atan2(math.sin(float(step.yaw) - yaw),
-                               math.cos(float(step.yaw) - yaw))
-        if distance <= self.resume_position_tolerance and abs(yaw_error) <= self.resume_yaw_tolerance:
+        if self._within_resume_tolerances(step, settle[1]):
             return "AT_POINT"
         self.last_error = "OFF_POINT"
         return "OFF_POINT"
+
+    def _settle_speed_limits(self, step):
+        return self.settle_linear, self.settle_angular
+
+    def _within_resume_tolerances(self, step, pose):
+        x, y, yaw = pose
+        distance = math.hypot(x - float(step.x), y - float(step.y))
+        yaw_error = math.atan2(math.sin(float(step.yaw) - yaw),
+                               math.cos(float(step.yaw) - yaw))
+        xy_tolerance, yaw_tolerance = self._resume_tolerances(step)
+        return distance <= xy_tolerance and abs(yaw_error) <= yaw_tolerance
+
+    def _resume_tolerances(self, step):
+        return self.resume_position_tolerance, self.resume_yaw_tolerance

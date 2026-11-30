@@ -3,12 +3,12 @@
 
 控制通道：12 个 ROS 2 服务（串口→ROS 桥接节点 inspire_gripper）。
 读写命令统一走 rclpy 持久化 client（首次使用时创建，之后复用），
-避免每次命令启动 ros2 CLI 子进程；读反馈（开口度/状态码）用于
-动作到位确认与空夹检测。反馈通道不可用时返回失败。
+避免每次命令启动 ros2 CLI 子进程。开口度用于张开确认，运行状态码用于
+闭合确认和空夹检测。反馈通道不可用时返回失败。
 
 重试策略：开/合命令无应答（回执丢失）或未确认到位时自动重发，
 最多 COMMAND_RETRIES 次。重发幂等（重复开/合无副作用），
-成功必须同时有命令回执和有效开口度反馈。
+成功必须同时有命令回执和有效的动作反馈。
 """
 
 import threading
@@ -19,12 +19,17 @@ from .base import GripperBase
 
 # ---- 动作确认阈值（按本台夹爪实测/经验值，不准时改这里）----
 APERTURE_OPEN_MIN = 900     # 开口度 ≥ 此值认为已张开到位
-APERTURE_EMPTY_MAX = 100    # 开口度 ≤ 此值认为空夹（未夹到物体）
 CONFIRM_OPEN_TIMEOUT = 4.0  # 每次张开尝试的到位确认窗口（秒）
+CONFIRM_CLOSE_TIMEOUT = 4.0
 CONFIRM_POLL = 0.15         # 确认轮询间隔（秒）
 COMMAND_RETRIES = 10        # 开/合无应答或未到位时的最大尝试次数
 CMD_ACK_TIMEOUT = 3.0       # 单次发令回执等待（秒）: 回执仅用于尽早发现
-                            # 死服务, 丢了靠重发补上, 到位判断看开口度
+                            # 死服务, 丢了靠重发补上
+
+# Inspire 4B4C 用户手册 2.4.11，读取运行状态（0x41）。
+STATUS_AT_MINIMUM = 0x02
+STATUS_CLOSING = 0x04
+STATUS_FORCE_STOP = 0x06
 
 
 class TwoFingerGripper(GripperBase):
@@ -225,10 +230,12 @@ class TwoFingerGripper(GripperBase):
         started = time.monotonic()
         res = self._rc_call(self._getstatus_cli, req, min(timeout, self._feedback_max_age))
         if res is None:
+            self.last_error = '二指夹爪状态反馈无响应或超时'
             return None
         try:
             status = (int(res.status), int(res.error), int(res.temp))
         except (AttributeError, TypeError, ValueError, OverflowError):
+            self.last_error = '二指夹爪状态反馈格式无效'
             return None
         if (status == (0, 0, 0) or any(v < 0 or v > 255 for v in status)
                 or time.monotonic() - started > self._feedback_max_age):
@@ -251,41 +258,51 @@ class TwoFingerGripper(GripperBase):
         self.last_error = '张开反馈未在超时内达到目标开口度'
         return False
 
-    def wait_closed(self, timeout=CONFIRM_OPEN_TIMEOUT) -> bool:
-        """三次独立读取均为闭合位置且稳定，才确认闭合动作完成。"""
+    def wait_closed(self, timeout=CONFIRM_CLOSE_TIMEOUT) -> bool:
+        """同一闭合终态连续返回两次，才确认闭合动作完成。"""
         deadline = time.monotonic() + timeout
-        last, stable = None, 0
-        while time.monotonic() < deadline:
-            aperture = self.get_aperture(timeout=min(1.5, deadline - time.monotonic()))
-            if aperture is None:
-                return False
-            stable = (stable + 1 if last is not None and aperture < APERTURE_OPEN_MIN
-                      and abs(aperture - last) <= 5.0 else 0)
-            if stable >= 3:
-                return True
-            last = aperture
-            time.sleep(CONFIRM_POLL)
-        self.last_error = '闭合反馈未在超时内停稳或夹爪仍张开'
+        previous, last_status = None, None
+        while (remaining := deadline - time.monotonic()) > 0.0:
+            feedback = self.get_status(timeout=remaining)
+            if feedback is None:
+                previous = None
+            else:
+                status, error, _ = feedback
+                if error:
+                    self.last_error = f'二指夹爪故障码 0x{error:02X}'
+                    return False
+                if status == previous and status in (STATUS_AT_MINIMUM, STATUS_FORCE_STOP):
+                    self.last_error = ''
+                    self._node.get_logger().info(f'[{self.name}] 闭合已确认（状态码 {status}）')
+                    return True
+                previous = last_status = status
+            time.sleep(min(CONFIRM_POLL, max(0.0, deadline - time.monotonic())))
+        self.last_error = (f'闭合状态确认超时（最后状态码 {last_status}）' if last_status is not None
+                           else '闭合状态反馈缺失或无效')
         return False
 
     def is_grasping(self) -> bool:
-        """判断是否夹住物体：现读开口度，> APERTURE_EMPTY_MAX 视为夹到。
-        第一次读数 ≤ 阈值时复测一次（可能还在闭合途中）。读不到返回 False。"""
+        """用新读到的力控停止状态确认夹持。"""
         if not self._close_confirmed:
             self.last_error = '闭合动作尚未确认，夹持状态未知'
             return False
-        a = self.get_aperture()
-        if a is None:
+        feedback = self.get_status()
+        # 保持过程中，夹爪可能短暂收紧以恢复夹持力。
+        if feedback is None or (feedback[0] == STATUS_CLOSING and feedback[1] == 0):
+            time.sleep(0.4)
+            feedback = self.get_status()
+        if feedback is None:
             return False
-        self._node.get_logger().info(f"[{self.name}] 当前开口度 {a:.0f}")
-        if APERTURE_EMPTY_MAX < a < APERTURE_OPEN_MIN:
+        status, error, _ = feedback
+        if error:
+            self.last_error = f'二指夹爪故障码 0x{error:02X}'
+            return False
+        if status == STATUS_FORCE_STOP:
+            self.last_error = ''
             return True
-        time.sleep(0.4)
-        a = self.get_aperture()
-        if a is None:
-            return False
-        self._node.get_logger().info(f"[{self.name}] 复测开口度 {a:.0f}")
-        return APERTURE_EMPTY_MAX < a < APERTURE_OPEN_MIN
+        self.last_error = ('已闭到最小开口，未确认夹到物体' if status == STATUS_AT_MINIMUM
+                           else f'未确认力控夹持（状态码 {status}）')
+        return False
 
     # ---------------- 指令（写命令） ----------------
 

@@ -20,6 +20,9 @@ def generate_launch_description():
         name="robot_patrol",
         parameters=[parameters, {
             'enable_recorded_routes': ParameterValue(LaunchConfiguration('enable_recorded_routes'), value_type=bool),
+            'enable_precision_parking': ParameterValue(LaunchConfiguration('enable_precision_parking'), value_type=bool),
+            'precision_parking_approach_distance': ParameterValue(
+                LaunchConfiguration('precision_parking_approach_distance'), value_type=float),
             'recorded_min_turning_radius': ParameterValue(LaunchConfiguration('recorded_min_turning_radius'), value_type=float),
             'recorded_footprint': ParameterValue(LaunchConfiguration('recorded_footprint'), value_type=str),
             'odom_topic': LaunchConfiguration('odom_topic'),
@@ -53,6 +56,8 @@ def generate_launch_description():
     )
     return LaunchDescription([
         DeclareLaunchArgument('enable_recorded_routes', default_value='false', choices=['true','false']),
+        DeclareLaunchArgument('enable_precision_parking', default_value='false', choices=['true', 'false']),
+        DeclareLaunchArgument('precision_parking_approach_distance', default_value='1.5'),
         DeclareLaunchArgument('recorded_min_turning_radius', default_value='0.69'),
         DeclareLaunchArgument('recorded_footprint', default_value='[[0.4475,0.28],[0.4475,-0.28],[-0.4475,-0.28],[-0.4475,0.28]]'),
         DeclareLaunchArgument('odom_topic', default_value='/odom'),

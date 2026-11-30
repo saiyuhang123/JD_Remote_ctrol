@@ -137,6 +137,8 @@ class PatrolNode(Node):
         self.declare_parameter("return_cancel_timeout_sec", 15.0)
         self.declare_parameter("web_map_dir", str(default_web_map_dir()))
         self.declare_parameter('enable_recorded_routes', False)
+        self.declare_parameter('enable_precision_parking', False)
+        self.declare_parameter('precision_parking_approach_distance', 1.5)
         self.declare_parameter('recorded_min_turning_radius', 0.69)
         self.declare_parameter('recorded_footprint', '[[0.4475,0.28],[0.4475,-0.28],[-0.4475,-0.28],[-0.4475,0.28]]')
         self.declare_parameter('recorded_detour_max_offset', 0.8)
@@ -1376,6 +1378,13 @@ class PatrolNode(Node):
                 from .recorded_routes.driver import RecordedDriver
                 driver_type = RecordedDriver
                 driver_extra = dict(roads=self.roads, plan=snapshot.recorded_plan, run_id=run_id)
+            elif self.get_parameter('enable_precision_parking').value:
+                from .precision_parking_driver import PrecisionParkingDriver
+                approach = float(self.get_parameter('precision_parking_approach_distance').value)
+                if not math.isfinite(approach) or approach <= 0.0:
+                    raise PatrolError('INVALID_DATA', '预停靠距离须为正的有限值')
+                driver_type = PrecisionParkingDriver
+                driver_extra = dict(approach_distance=approach)
             driver = driver_type(
                 self,
                 **driver_extra,

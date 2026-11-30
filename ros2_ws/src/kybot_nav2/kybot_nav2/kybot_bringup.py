@@ -186,7 +186,8 @@ def fastlio_nodes(args, mapping):
     return nodes
 
 
-def nav2_nodes(map_yaml, amcl=False, params_file=None, odom_topic='/odometry/filtered'):
+def nav2_nodes(map_yaml, amcl=False, params_file=None, odom_topic='/odometry/filtered',
+               precision_parking=False):
     nav_share = share('kybot_nav2')
     params = existing_file(params_file, 'Nav2 参数') if params_file else str(nav_share/'config/kybot/nav2.yaml')
     nodes = [Node(package='nav2_map_server', executable='map_server', name='map_server',
@@ -211,12 +212,18 @@ def nav2_nodes(map_yaml, amcl=False, params_file=None, odom_topic='/odometry/fil
                                 ('nav2_waypoint_follower', 'waypoint_follower'),
                                 ('nav2_velocity_smoother', 'velocity_smoother')]:
         remappings = []
+        overrides = {'odom_topic': odom_topic}
         if executable in ('controller_server', 'behavior_server'):
             remappings = [('cmd_vel', '/cmd_vel_nav')]
         elif executable == 'velocity_smoother':
             remappings = [('cmd_vel', '/cmd_vel_nav'), ('cmd_vel_smoothed', '/cmd_vel_auto')]
+        if executable == 'controller_server' and precision_parking:
+            overrides.update({
+                'goal_checker.xy_goal_tolerance': 0.15,
+                'goal_checker.yaw_goal_tolerance': 0.26179939,
+            })
         nodes.append(Node(package=package, executable=executable, name=executable,
-                          parameters=[params, {'odom_topic': odom_topic}],
+                          parameters=[params, overrides],
                           remappings=remappings, output='screen'))
         names.append(executable)
     nodes.append(Node(package='nav2_lifecycle_manager', executable='lifecycle_manager',
@@ -226,7 +233,7 @@ def nav2_nodes(map_yaml, amcl=False, params_file=None, odom_topic='/odometry/fil
     return nodes
 
 
-def patrol_nodes(args, odom_topic='/odometry/filtered'):
+def patrol_nodes(args, odom_topic='/odometry/filtered', precision_parking=False):
     if not enabled(args, 'enable_patrol'):
         return []
     launch = share('robot_patrol')/'launch/patrol.launch.py'
@@ -238,6 +245,9 @@ def patrol_nodes(args, odom_topic='/odometry/filtered'):
             PythonLaunchDescriptionSource(str(launch)),
             launch_arguments={'enable_recorded_routes': 'false', 'enable_guard': 'true',
                               'start_deepseek_vision': 'false',
+                              'enable_precision_parking': 'true' if precision_parking else 'false',
+                              'precision_parking_approach_distance':
+                                  args.get('precision_parking_approach_distance', '1.5'),
                               'odom_topic': odom_topic}.items()),
     ]
 
@@ -308,10 +318,19 @@ def configure_fastlio(context, mapping):
     if not mapping and odom_source != 'lio':
         raise ValueError('KYBOT FAST-LIO 定位导航固定使用 lio（FAST-LIO 自身 odom → base_link）')
     nodes = base_nodes(args, use_ekf=mapping) + fastlio_nodes(args, mapping)
+    precision_parking = (not mapping and enabled(args, 'enable_patrol')
+                         and enabled(args, 'enable_precision_parking'))
     if not mapping:
-        nodes += nav2_nodes(args['map'], params_file=args.get('nav2_params'), odom_topic='/Odometry')
+        nodes += nav2_nodes(args['map'], params_file=args.get('nav2_params'),
+                            odom_topic='/Odometry', precision_parking=precision_parking)
+    if precision_parking:
+        nodes.append(Node(
+            package='kybot_precision_parking', executable='precision_parking',
+            parameters=[{'pcd_map': existing_file(args['pcd_map'], '定位 PCD 地图')}],
+            output='screen',
+        ))
     # 巡检到点和 guard 停稳检查需要 YHS 实测车速，位姿仍由 FAST-LIO 的 TF 提供。
-    nodes += patrol_nodes(args, odom_topic='/odom')
+    nodes += patrol_nodes(args, odom_topic='/odom', precision_parking=precision_parking)
     nodes += polish_nodes(args)
     nodes += rviz_node(args, mapping, 'fastlio')
     return nodes
