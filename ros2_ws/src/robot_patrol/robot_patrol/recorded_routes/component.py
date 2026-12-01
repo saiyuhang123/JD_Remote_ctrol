@@ -54,11 +54,12 @@ class RoadComponent:
         self.last_detour_preview = 0.0
         self.service = node.create_service(RoadCommand, '/patrol/road_command', self.command,
                                           callback_group=node._callback_group)
-        self.timer = node.create_timer(0.1, self.tick, callback_group=node._callback_group)
+        fast_group = getattr(node, '_fast_group', node._callback_group)
+        self.timer = node.create_timer(0.1, self.tick, callback_group=fast_group)
         self.progress_sub = node.create_subscription(String, '/patrol/recorded_progress', self.on_progress,
-                                                      10, callback_group=node._callback_group)
+                                                      10, callback_group=fast_group)
         self.operator_sub=node.create_subscription(OperatorHeartbeat,'/patrol/operator_heartbeat',self.on_operator,
-                                                    10,callback_group=node._callback_group)
+                                                    10,callback_group=fast_group)
 
     def on_operator(self,message):
         with self.lock:

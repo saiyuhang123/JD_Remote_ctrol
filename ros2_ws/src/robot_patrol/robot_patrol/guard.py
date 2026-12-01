@@ -7,7 +7,7 @@ import threading
 import time
 
 import rclpy
-from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
 from rclpy.qos import qos_profile_action_status_default, qos_profile_sensor_data
@@ -58,6 +58,7 @@ class PatrolGuard(Node):
         # let the action-status subscription and cancel response run while the
         # reset service callback is waiting.
         self._callback_group = ReentrantCallbackGroup()
+        self._fast_group = MutuallyExclusiveCallbackGroup()
         self._state_lock = threading.RLock()
         self._nav_goal_lock = threading.RLock()
         self._nav_cancel_lock = threading.Lock()
@@ -97,6 +98,8 @@ class PatrolGuard(Node):
                 self.get_parameter("unexpected_nav_goal_grace_sec").value),
         )
         self._last_log_key: tuple[bool, bool, str] | None = None
+        self._last_status_key: tuple[bool, bool, str, str, bool] | None = None
+        self._last_status_pub_time: float = -1e9
 
         self._lock_pub = self.create_publisher(Bool, "/patrol/stop_lock", 10)
         self._ready_pub = self.create_publisher(Bool, "/patrol/guard_ready", 10)
@@ -104,16 +107,16 @@ class PatrolGuard(Node):
 
         self.create_subscription(
             ExecutorHeartbeat, "/patrol/executor_heartbeat", self._on_executor, 10,
-            callback_group=self._callback_group)
+            callback_group=self._fast_group)
         self.create_subscription(
             OperatorHeartbeat, "/patrol/operator_heartbeat", self._on_operator, 10,
-            callback_group=self._callback_group)
+            callback_group=self._fast_group)
         self.create_subscription(
             Odometry, str(self.get_parameter("odom_topic").value), self._on_odom,
-            qos_profile_sensor_data, callback_group=self._callback_group)
+            qos_profile_sensor_data, callback_group=self._fast_group)
         self.create_subscription(
             DiagnosticArray, str(self.get_parameter("mux_diagnostics_topic").value),
-            self._on_mux_diagnostics, 10, callback_group=self._callback_group)
+            self._on_mux_diagnostics, 10, callback_group=self._fast_group)
         self.create_subscription(
             GoalStatusArray, self._nav_action_name + "/_action/status",
             self._on_nav_goal_status, qos_profile_action_status_default,
@@ -130,7 +133,8 @@ class PatrolGuard(Node):
             callback_group=self._callback_group)
 
         period = max(0.02, float(self.get_parameter("publish_period_sec").value))
-        self.create_timer(period, self._on_timer, callback_group=self._callback_group)
+        self._status_heartbeat_sec = max(period, 0.25)
+        self.create_timer(period, self._on_timer, callback_group=self._fast_group)
         self._publish_decision(self._evaluate(), time.monotonic(), force=True)
         # A missing action-status message is not evidence that no old goal
         # exists. Perform an explicit cancel-all reconciliation against the
@@ -487,16 +491,27 @@ class PatrolGuard(Node):
     def _publish_decision(self, decision: GuardDecision, now: float,
                           force: bool = False) -> None:
         self._lock_pub.publish(Bool(data=bool(decision.locked)))
-        self._ready_pub.publish(Bool(data=bool(decision.ready)))
-        payload = {
-            "ready": bool(decision.ready),
-            "locked": bool(decision.locked),
-            "fault_code": decision.fault_code,
-            "reason": decision.reason,
-            "startup": bool(decision.startup),
-            "stamp_ns": time.time_ns(),
-        }
-        self._status_pub.publish(String(data=json.dumps(payload, ensure_ascii=False)))
+        status_key = (
+            bool(decision.ready),
+            bool(decision.locked),
+            decision.fault_code,
+            decision.reason,
+            bool(decision.startup),
+        )
+        if (force or status_key != self._last_status_key or
+                (now - self._last_status_pub_time) >= self._status_heartbeat_sec):
+            self._last_status_key = status_key
+            self._last_status_pub_time = now
+            self._ready_pub.publish(Bool(data=bool(decision.ready)))
+            payload = {
+                "ready": bool(decision.ready),
+                "locked": bool(decision.locked),
+                "fault_code": decision.fault_code,
+                "reason": decision.reason,
+                "startup": bool(decision.startup),
+                "stamp_ns": time.time_ns(),
+            }
+            self._status_pub.publish(String(data=json.dumps(payload, ensure_ascii=False)))
         key = (decision.ready, decision.locked, decision.fault_code)
         if force or key != self._last_log_key:
             self._last_log_key = key

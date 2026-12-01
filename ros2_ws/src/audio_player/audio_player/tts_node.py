@@ -24,7 +24,7 @@ from collections import OrderedDict
 
 import rclpy
 from rclpy.node import Node
-from rclpy.executors import MultiThreadedExecutor, ExternalShutdownException
+from rclpy.executors import SingleThreadedExecutor, ExternalShutdownException
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
 from std_msgs.msg import String
 from robot_common.paths import PROJECT_ROOT
@@ -556,7 +556,7 @@ def main():
             rclpy.init()
             node = TtsNode()
             observer = None
-            executor = MultiThreadedExecutor(num_threads=2)
+            executor = SingleThreadedExecutor()
             executor.add_node(node)
             try:
                 if bool(node.get_parameter('enable_prompts').value):

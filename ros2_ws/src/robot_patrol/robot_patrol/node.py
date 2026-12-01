@@ -13,7 +13,7 @@ import uuid
 import rclpy
 from rclpy.node import Node
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
-from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.callback_groups import MutuallyExclusiveCallbackGroup, ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, qos_profile_sensor_data
 from rclpy.time import Time
@@ -159,6 +159,7 @@ class PatrolNode(Node):
             'inspection_default_prompt', DIGITAL_METER_PROMPT)
 
         self._callback_group = ReentrantCallbackGroup()
+        self._fast_group = MutuallyExclusiveCallbackGroup()
         self._instance_id = "patrol_" + uuid.uuid4().hex
         database_path = str(self.get_parameter("database_path").value)
         if os.environ.get("ROBOT_PATROL_DB"):
@@ -216,7 +217,17 @@ class PatrolNode(Node):
         self._guard_ready: bool | None = None
         self._guard_time = 0.0
 
-        self._tf_feedback = TfFeedback(self)
+        odom_topic = str(self.get_parameter("odom_topic").value)
+        # Keep high-rate TF and odometry reception on a tiny dedicated single-threaded
+        # node so 30 Hz /odom never rebuilds patrol_node's 55-entity MultiThreadedExecutor WaitSet.
+        self._tf_feedback = TfFeedback(
+            self,
+            extra_subscriptions=(
+                (Odometry, odom_topic, self._on_odom, qos_profile_sensor_data),
+                # Continuous LIO base pose is optional and only used by recorded roads.
+                (Odometry, "/odom_lio", self._on_lio_odom, qos_profile_sensor_data),
+            ),
+        )
         self.tf_buffer = self._tf_feedback.buffer
 
         status_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
@@ -225,30 +236,20 @@ class PatrolNode(Node):
                                                  callback_group=self._callback_group)
         self._events_pub = self.create_publisher(String, '/patrol/events', 20,
                                                 callback_group=self._callback_group)
-        odom_topic = str(self.get_parameter("odom_topic").value)
-        self.create_subscription(Odometry, odom_topic,
-                                 self._on_odom, qos_profile_sensor_data,
-                                 callback_group=self._callback_group)
-        # Continuous LIO base pose is optional and only used by recorded roads.
-        # In wheel_imu mode the configured odometry topic is the EKF output,
-        # which drifts several percent over a segment; /odom_lio is the LIO
-        # pose that the ICP map correction actually refers to.
-        self.create_subscription(Odometry, "/odom_lio", self._on_lio_odom, qos_profile_sensor_data,
-                                 callback_group=self._callback_group)
         self.create_subscription(Bool, "/emergency_stop", self._on_estop, 10,
-                                 callback_group=self._callback_group)
+                                 callback_group=self._fast_group)
         self.create_subscription(Bool, "/patrol/guard_ready", self._on_guard_ready, 10,
-                                 callback_group=self._callback_group)
+                                 callback_group=self._fast_group)
         map_qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                             durability=DurabilityPolicy.TRANSIENT_LOCAL)
         self.create_subscription(OccupancyGrid, "/map", self._on_map, map_qos,
-                                 callback_group=self._callback_group)
+                                 callback_group=self._fast_group)
         self.create_subscription(
             Twist, str(self.get_parameter("teleop_topic").value), self._on_manual_velocity, 10,
-            callback_group=self._callback_group)
+            callback_group=self._fast_group)
         self.create_subscription(
             String, "/patrol/guard_status", self._on_guard_status, 10,
-            callback_group=self._callback_group)
+            callback_group=self._fast_group)
         self._executor_heartbeat_pub = self.create_publisher(
             ExecutorHeartbeat, "/patrol/executor_heartbeat", 10)
 
@@ -294,12 +295,12 @@ class PatrolNode(Node):
 
         period = float(self.get_parameter("status_period_sec").value)
         self._status_timer = self.create_timer(max(0.2, period), self._publish_last_status,
-                                               callback_group=self._callback_group)
+                                               callback_group=self._fast_group)
         heartbeat_period = max(0.05, float(
             self.get_parameter("executor_heartbeat_period_sec").value))
         self._executor_heartbeat_timer = self.create_timer(
             heartbeat_period, self._publish_executor_heartbeat,
-            callback_group=self._callback_group)
+            callback_group=self._fast_group)
         self.get_logger().info(f"robot_patrol started, instance={self._instance_id}")
         self._publish_last_status()
         self._publish_executor_heartbeat()

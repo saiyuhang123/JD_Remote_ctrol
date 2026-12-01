@@ -82,7 +82,7 @@ inspection_recorder:
 
 patrol_guard:
   ros__parameters:
-    publish_period_sec: 0.05
+    publish_period_sec: 0.10
     executor_timeout_sec: 1.5
     operator_timeout_sec: 1.5
     startup_grace_sec: 1.0
