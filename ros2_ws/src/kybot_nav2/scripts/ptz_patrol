@@ -1,0 +1,5 @@
+#!/usr/bin/env python3
+from kybot_nav2.ptz_patrol import main
+
+if __name__ == '__main__':
+    main()

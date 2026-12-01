@@ -2,19 +2,25 @@
 <package format="3">
   <name>kybot_precision_parking</name>
   <version>0.1.0</version>
-  <description>Standalone precision parking experiment for the KYBOT Ackermann chassis</description>
+  <description>Standalone precision parking experiment for the KYBOT Ackermann chassis (C++)</description>
   <maintainer email="dev@example.com">nvidia</maintainer>
   <license>Proprietary</license>
-  <buildtool_depend>ament_python</buildtool_depend>
-  <exec_depend>geometry_msgs</exec_depend>
-  <exec_depend>nav_msgs</exec_depend>
-  <exec_depend>patrol_interfaces</exec_depend>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>rclcpp_action</depend>
+  <depend>geometry_msgs</depend>
+  <depend>nav_msgs</depend>
+  <depend>patrol_interfaces</depend>
+  <depend>std_msgs</depend>
+  <depend>std_srvs</depend>
+  <depend>tf2</depend>
+  <depend>tf2_ros</depend>
   <exec_depend>rclpy</exec_depend>
-  <exec_depend>std_msgs</exec_depend>
-  <exec_depend>std_srvs</exec_depend>
   <exec_depend>tf2_ros_py</exec_depend>
+  <test_depend>ament_cmake_gtest</test_depend>
   <test_depend>python3-pytest</test_depend>
   <export>
-    <build_type>ament_python</build_type>
+    <build_type>ament_cmake</build_type>
   </export>
 </package>
