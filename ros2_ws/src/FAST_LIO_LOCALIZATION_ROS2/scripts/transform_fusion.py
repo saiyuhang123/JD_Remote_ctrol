@@ -31,10 +31,17 @@ class TransformFusionNode(Node):
         self.cur_odom_fastlio = None        # FastLIO /Odometry: odom_FL -> body
         self.cur_map_to_odom_fl = None      # ICP 结果: map -> odom_FL
 
-        # tf buffer 用于获取 EKF 发布的 odom->base_link
-        self.tf_buffer = tf2_ros.Buffer()
-        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
+        # 仅 wheel/wheel_imu 模式需要监听 EKF 发布的 odom->base_link；
+        # lio 模式全程不查 tf_buffer，避免白白反序列化全系统高频 /tf。
+        if self.odom_source != 'lio':
+            self.tf_buffer = tf2_ros.Buffer()
+            self.tf_listener = tf2_ros.TransformListener(self.tf_buffer, self)
+        else:
+            self.tf_buffer = None
+            self.tf_listener = None
         self._last_tf_warn = 0.0   # warn 节流用 (monotonic 秒)
+        self._cached_lio_key = None
+        self._cached_lio_data = None
 
         # 구독자
         self.create_subscription(Odometry, '/Odometry', self.cb_save_fastlio_odom, 1)
@@ -125,50 +132,66 @@ class TransformFusionNode(Node):
 
     def timer_callback(self):
         with self.lock:
-            fastlio_odom = copy.deepcopy(self.cur_odom_fastlio)
-            map2odom_fl  = copy.deepcopy(self.cur_map_to_odom_fl)
+            fastlio_odom = self.cur_odom_fastlio
+            map2odom_fl  = self.cur_map_to_odom_fl
         if fastlio_odom is None or map2odom_fl is None:
             return
 
-        # FastLIO 的全局位姿: map -> body
-        T_map_to_odom_fl   = self.pose_to_mat(map2odom_fl)
-        T_odom_fl_to_body  = self.pose_to_mat(fastlio_odom)
-        T_map_to_body      = self._mat_mul(T_map_to_odom_fl, T_odom_fl_to_body)
-        T_map_to_base = self._mat_mul(T_map_to_body, self._inv_mat(self.base_from_body))
-
-        # LIO odometry and /Odometry use the very same world origin and
-        # body->base extrinsic. Their algebra cancels exactly: map->odom is
-        # the ICP transform. Looking up a historical, receipt-stamped TF here
-        # would inject a second, delayed vehicle displacement into map->odom.
         if self.odom_source == 'lio':
-            T_map_to_odom = T_map_to_odom_fl
+            cache_key = (id(fastlio_odom), id(map2odom_fl))
+            if self._cached_lio_key == cache_key:
+                trans, quat, odom_xyz, odom_quat, xyz_lio, q_lio, xyz, quat2 = self._cached_lio_data
+            else:
+                T_map_to_odom_fl  = self.pose_to_mat(map2odom_fl)
+                T_odom_fl_to_body = self.pose_to_mat(fastlio_odom)
+                inv_base          = self._inv_mat(self.base_from_body)
+                T_odom_to_base    = self._mat_mul(T_odom_fl_to_body, inv_base)
+                T_map_to_base     = self._mat_mul(T_map_to_odom_fl, T_odom_to_base)
+                trans     = T_map_to_odom_fl[:3, 3]
+                quat      = self._mat_to_quat(T_map_to_odom_fl)
+                odom_xyz  = T_odom_to_base[:3, 3]
+                odom_quat = self._mat_to_quat(T_odom_to_base)
+                xyz_lio, q_lio = trans, quat
+                xyz       = T_map_to_base[:3, 3]
+                quat2     = self._mat_to_quat(T_map_to_base)
+                self._cached_lio_key = cache_key
+                self._cached_lio_data = (trans, quat, odom_xyz, odom_quat, xyz_lio, q_lio, xyz, quat2)
         else:
+            # FastLIO 的全局位姿: map -> body
+            T_map_to_odom_fl   = self.pose_to_mat(map2odom_fl)
+            T_odom_fl_to_body  = self.pose_to_mat(fastlio_odom)
+            T_map_to_body      = self._mat_mul(T_map_to_odom_fl, T_odom_fl_to_body)
+            T_map_to_base = self._mat_mul(T_map_to_body, self._inv_mat(self.base_from_body))
             T_map_to_odom = self._wheel_map_to_odom(fastlio_odom, T_map_to_base)
             if T_map_to_odom is None:
                 return
+            trans = T_map_to_odom[:3, 3]
+            quat  = self._mat_to_quat(T_map_to_odom)
+            xyz_lio = T_map_to_odom_fl[:3, 3]
+            q_lio = self._mat_to_quat(T_map_to_odom_fl)
+            xyz = T_map_to_base[:3, 3]
+            quat2 = self._mat_to_quat(T_map_to_base)
 
-        trans = T_map_to_odom[:3, 3]
-        quat  = self._mat_to_quat(T_map_to_odom)
+        now_stamp = self.get_clock().now().to_msg()
+        transforms = []
 
         # map -> odom
         t_msg = TransformStamped()
-        t_msg.header.stamp = self.get_clock().now().to_msg()
+        t_msg.header.stamp = now_stamp
         t_msg.header.frame_id    = 'map'
         t_msg.child_frame_id     = 'odom'
-        t_msg.transform.translation.x = trans[0]
-        t_msg.transform.translation.y = trans[1]
-        t_msg.transform.translation.z = trans[2]
-        t_msg.transform.rotation.x    = quat[0]
-        t_msg.transform.rotation.y    = quat[1]
-        t_msg.transform.rotation.z    = quat[2]
-        t_msg.transform.rotation.w    = quat[3]
-        self.tf_broadcaster.sendTransform(t_msg)
+        t_msg.transform.translation.x = float(trans[0])
+        t_msg.transform.translation.y = float(trans[1])
+        t_msg.transform.translation.z = float(trans[2])
+        t_msg.transform.rotation.x    = float(quat[0])
+        t_msg.transform.rotation.y    = float(quat[1])
+        t_msg.transform.rotation.z    = float(quat[2])
+        t_msg.transform.rotation.w    = float(quat[3])
+        transforms.append(t_msg)
+
         if self.odom_source == 'lio':
-            T_odom_to_base = self._mat_mul(T_odom_fl_to_body, self._inv_mat(self.base_from_body))
-            odom_xyz = T_odom_to_base[:3, 3]
-            odom_quat = self._mat_to_quat(T_odom_to_base)
             odom_tf = TransformStamped()
-            odom_tf.header.stamp = t_msg.header.stamp
+            odom_tf.header.stamp = now_stamp
             odom_tf.header.frame_id = 'odom'
             odom_tf.child_frame_id = 'base_link'
             odom_tf.transform.translation.x = float(odom_xyz[0])
@@ -177,19 +200,17 @@ class TransformFusionNode(Node):
             odom_tf.transform.rotation = Quaternion(
                 x=float(odom_quat[0]), y=float(odom_quat[1]),
                 z=float(odom_quat[2]), w=float(odom_quat[3]))
-            self.tf_broadcaster.sendTransform(odom_tf)
+            transforms.append(odom_tf)
         if self.broadcast_lio_frame:
             lio_tf = TransformStamped()
-            lio_tf.header.stamp = t_msg.header.stamp
+            lio_tf.header.stamp = now_stamp
             lio_tf.header.frame_id, lio_tf.child_frame_id = 'map', 'lio_odom'
-            xyz_lio = T_map_to_odom_fl[:3, 3]
-            q_lio = self._mat_to_quat(T_map_to_odom_fl)
             lio_tf.transform.translation.x, lio_tf.transform.translation.y, lio_tf.transform.translation.z = map(float, xyz_lio)
             lio_tf.transform.rotation = Quaternion(x=float(q_lio[0]), y=float(q_lio[1]), z=float(q_lio[2]), w=float(q_lio[3]))
-            self.tf_broadcaster.sendTransform(lio_tf)
+            transforms.append(lio_tf)
 
-        xyz = T_map_to_base[:3, 3]
-        quat2 = self._mat_to_quat(T_map_to_base)
+        # 合并为单条 TFMessage 发送，大幅减少下游 Python TransformListener 的回调次数
+        self.tf_broadcaster.sendTransform(transforms)
         loc_msg = Odometry()
         loc_msg.header.stamp = fastlio_odom.header.stamp
         loc_msg.header.frame_id = 'map'

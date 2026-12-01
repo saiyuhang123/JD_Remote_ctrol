@@ -455,10 +455,29 @@ class ToolExecutor:
         except ImportError:
             self._logger.warn('yunle_msgs 不可用，电池查询将报告无数据')
         self._tf_buffer = None
+        self._tf_subscriptions = []
+        self._nav_tf_frames = {
+            'map', 'odom', 'lio_odom', 'camera_init',
+            'base_link', 'base_footprint', 'imu_link',
+        }
         try:
-            from tf2_ros import Buffer, TransformListener
+            from tf2_ros import Buffer
             self._tf_buffer = Buffer()
-            self._tf_listener = TransformListener(self._tf_buffer, node)
+            if hasattr(self._tf_buffer, 'set_transform'):
+                from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+                from tf2_msgs.msg import TFMessage
+                tf_qos = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT)
+                tf_static_qos = QoSProfile(
+                    depth=20, reliability=ReliabilityPolicy.RELIABLE,
+                    durability=DurabilityPolicy.TRANSIENT_LOCAL)
+                self._tf_subscriptions = [
+                    node.create_subscription(TFMessage, '/tf', self._on_tf, tf_qos),
+                    node.create_subscription(
+                        TFMessage, '/tf_static', self._on_tf_static, tf_static_qos),
+                ]
+            else:
+                from tf2_ros import TransformListener
+                self._tf_listener = TransformListener(self._tf_buffer, node)
         except ImportError:
             self._logger.warn('tf2_ros 不可用，跨坐标系最近点查询将拒绝估算')
 
@@ -561,6 +580,22 @@ class ToolExecutor:
     def _on_battery(self, message):
         with self._telemetry_lock:
             self._battery = (message, time.monotonic())
+
+    def _on_tf(self, message):
+        frames = self._nav_tf_frames
+        for transform in message.transforms:
+            parent = transform.header.frame_id.lstrip('/')
+            child = transform.child_frame_id.lstrip('/')
+            if parent in frames and child in frames:
+                self._tf_buffer.set_transform(transform, 'tf')
+
+    def _on_tf_static(self, message):
+        frames = self._nav_tf_frames
+        for transform in message.transforms:
+            parent = transform.header.frame_id.lstrip('/')
+            child = transform.child_frame_id.lstrip('/')
+            if parent in frames and child in frames:
+                self._tf_buffer.set_transform_static(transform, 'tf_static')
 
     def _on_localization_odom(self, message):
         # FAST-LIO 的 /Odometry 含位姿，未填充 twist，不能证明底盘停稳。

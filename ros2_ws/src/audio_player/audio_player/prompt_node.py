@@ -14,6 +14,7 @@ from nav_msgs.msg import Odometry
 from nav2_msgs.action import NavigateToPose
 from patrol_interfaces.msg import OperatorHeartbeat, PatrolStatus, ExecutorHeartbeat
 from std_msgs.msg import Bool, String
+from tf2_msgs.msg import TFMessage
 from yunle_msgs.msg import Battery
 import tf2_ros
 
@@ -65,10 +66,39 @@ class StatusPrompts(Node):
                 latched if topic == '/audio/intercom_state' else 20)
         self.create_subscription(String, '/hk_camera/status', self._camera_status, 10)
         self._tf = tf2_ros.Buffer()
-        self._listener = tf2_ros.TransformListener(self._tf, self)
+        # 只接收与定位就绪判断相关的导航 TF，忽略机械臂等高频关节 /tf，降低空闲 CPU
+        base_frame = self.config.get('base_frame', 'base_link').lstrip('/')
+        self._nav_tf_frames = {'map', 'odom', 'lio_odom', 'base_link', 'base_footprint', base_frame}
+        self._tf_last_write = {}
+        tf_qos = QoSProfile(depth=20, reliability=ReliabilityPolicy.BEST_EFFORT)
+        tf_static_qos = QoSProfile(depth=20, reliability=ReliabilityPolicy.RELIABLE,
+                                   durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self._tf_sub = self.create_subscription(TFMessage, '/tf', self._on_tf, tf_qos)
+        self._tf_static_sub = self.create_subscription(
+            TFMessage, '/tf_static', self._on_tf_static, tf_static_qos)
         self._nav_client = ActionClient(self, NavigateToPose, '/navigate_to_pose')
         self.create_timer(.2, self._tick)
         self.get_logger().info('30 fixed voice prompts enabled; status observation only')
+
+    def _on_tf(self, message):
+        now = time.monotonic()
+        frames = self._nav_tf_frames
+        for transform in message.transforms:
+            parent = transform.header.frame_id.lstrip('/')
+            child = transform.child_frame_id.lstrip('/')
+            if parent in frames and child in frames:
+                key = (parent, child)
+                if now - self._tf_last_write.get(key, 0.0) >= 0.15:
+                    self._tf_last_write[key] = now
+                    self._tf.set_transform(transform, 'tf')
+
+    def _on_tf_static(self, message):
+        frames = self._nav_tf_frames
+        for transform in message.transforms:
+            parent = transform.header.frame_id.lstrip('/')
+            child = transform.child_frame_id.lstrip('/')
+            if parent in frames and child in frames:
+                self._tf.set_transform_static(transform, 'tf_static')
 
     def _send(self, notices):
         for item in notices or []:
