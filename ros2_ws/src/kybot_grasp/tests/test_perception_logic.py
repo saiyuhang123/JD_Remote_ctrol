@@ -150,3 +150,15 @@ def test_placement_uses_fresh_configured_class_and_camera_left(label):
     assert prompts[-1] == {'vase'}
     placement_parameter.value = '  '
     assert not node._validate_placement_class([placement_parameter]).successful
+
+
+def test_linkerhand_falls_back_to_interior_roi_when_center_has_hole():
+    depth = np.full((40, 40), 3000, dtype=np.uint16)
+    # 物体位于 [8:32, 8:32]，前景深度 1600 (0.40m)，但正中心 7x7 全为空洞 0
+    depth[8:32, 8:32] = 1600
+    depth[16:25, 16:25] = 0
+    sample = sample_depth(depth, [8, 8, 32, 32], 'linkerhand')
+    assert sample is not None
+    assert sample.raw_depth == 1600
+    assert sample_depth(np.zeros((40, 40), dtype=np.uint16),
+                        [8, 8, 32, 32], 'linkerhand') is None

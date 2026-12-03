@@ -95,8 +95,8 @@ class TwoFingerGripper(GripperBase):
 
     @property
     def grasp_offset_world(self) -> np.ndarray:
-        # 指尖中点对准物体中心
-        return np.array([0.0, 0.0, 0.0])
+        # 指尖中点相对目标向下偏移 1.5cm
+        return np.array([0.0, 0.0, -0.015])
 
     @property
     def tool_length(self) -> float:

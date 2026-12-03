@@ -45,8 +45,27 @@ def sample_depth(depth_image, box, mode):
     patch = depth_image[max(0, center_v - 3):min(height, center_v + 4),
                         max(0, center_u - 3):min(width, center_u + 4)]
     valid = patch[patch > 0]
+    if valid.size > 0:
+        return DepthSample(float(np.median(valid)), float(center_u), float(center_v))
+
+    # 中心 7x7 落入反光/结构光空洞时，回退到检测框内缩 20% 区域的前景有效深度，
+    # 避免物体明明有大片有效深度却整帧被判“深度无效”。
+    box_width = max(0, x2 - x1)
+    box_height = max(0, y2 - y1)
+    roi_x1 = max(0, int(x1 + 0.20 * box_width))
+    roi_x2 = min(width, int(x2 - 0.20 * box_width))
+    roi_y1 = max(0, int(y1 + 0.20 * box_height))
+    roi_y2 = min(height, int(y2 - 0.20 * box_height))
+    roi = depth_image[roi_y1:roi_y2, roi_x1:roi_x2]
+    valid = roi[roi > 0]
     if valid.size == 0:
         return None
+    threshold = float(np.percentile(valid, 25))
+    mask = (roi > 0) & (roi <= threshold)
+    ys, xs = np.nonzero(mask)
+    if xs.size:
+        return DepthSample(float(np.median(roi[mask])),
+                           roi_x1 + float(np.mean(xs)), roi_y1 + float(np.mean(ys)))
     return DepthSample(float(np.median(valid)), float(center_u), float(center_v))
 
 
